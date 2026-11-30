@@ -356,10 +356,16 @@ def select_daily_topics(count: int = 2, channel: Channel | None = None) -> list[
         return covered_by(lessons[key].get("title"), recent) is not None
 
     if not channel.builtin:
+        # The same tests the picking below makes: a script too like one
+        # already made counted as unused, so nothing new was written, then the
+        # picking dropped it and the day was "no fresh topic".
+        made = [_lesson_signature(lessons[key]) for key in history
+                if key in lessons and not key.startswith("long_")]
         unused = [
             key for key in lessons
             if not key.startswith("long_") and key not in history and key not in today_topics
             and not repeats(key)
+            and not any(_too_similar_signature(_lesson_signature(lessons[key]), sig) for sig in made)
         ]
         shortage = max(0, count - len(unused))
         if shortage:

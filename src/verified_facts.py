@@ -164,6 +164,43 @@ def _bank_rows(channel: Channel) -> dict:
 # Subjects whose script could not be written in this run; not offered again.
 _FAILED: dict[tuple[str, bool], set[str]] = {}
 
+# Subjects that can never work (no Wikipedia article, an article too short, a
+# subject the channel already covered), remembered across runs. Kept only in
+# this run, DimeHorizon looked up "Emergency fund" and "Rebalancing
+# (portfolio)" again in every run for a week and made no Short.
+UNUSABLE_FILE = settings.root / "data" / "unusable_subjects.json"
+UNUSABLE_DAYS = 30
+
+
+def _unusable(channel_id: str, long_form: bool) -> set[str]:
+    from datetime import datetime, timedelta, timezone
+
+    try:
+        rows = json.loads(UNUSABLE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    since = (datetime.now(timezone.utc) - timedelta(days=UNUSABLE_DAYS)).isoformat()
+    kind = "long" if long_form else "short"
+    return {name for name, when in (rows.get(channel_id, {}).get(kind) or {}).items() if str(when) >= since}
+
+
+def mark_unusable(channel_id: str, long_form: bool, name: str) -> None:
+    """Not offered again in this run, nor in the next UNUSABLE_DAYS days."""
+    from datetime import datetime, timezone
+
+    name = str(name or "").strip().lower()
+    if not name:
+        return
+    _FAILED.setdefault((channel_id, long_form), set()).add(name)
+    try:
+        rows = json.loads(UNUSABLE_FILE.read_text(encoding="utf-8")) if UNUSABLE_FILE.exists() else {}
+        kind = "long" if long_form else "short"
+        rows.setdefault(channel_id, {}).setdefault(kind, {})[name] = datetime.now(timezone.utc).isoformat()
+        UNUSABLE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        UNUSABLE_FILE.write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        print(f"[verified_facts] {channel_id}: '{name}' not remembered as unusable ({exc})")
+
 
 def _covered_recently(channel: Channel, name: str, long_form: bool) -> str | None:
     """A recent title of this channel (database or YouTube) that names this subject.
@@ -187,7 +224,7 @@ def _used_subjects(channel: Channel, long_form: bool) -> set[str]:
         for key, raw in _bank_rows(channel).items()
         if raw.get("source_title") and key.startswith("long_") == long_form
     }
-    return used | _FAILED.get((channel.id, long_form), set())
+    return used | _FAILED.get((channel.id, long_form), set()) | _unusable(channel.id, long_form)
 
 
 # A "world" run gives each country this many Shorts before moving on: 100
@@ -354,7 +391,15 @@ def _suggested_subjects(channel: Channel, used: set[str]) -> list[str]:
            if recent else "")
         + 'Return ONLY JSON: {"names": [str]}'
     )
-    names = [str(name).strip() for name in raw.get("names") or [] if str(name).strip()]
+    # The models do not always keep to the asked shape: a bare list, or the
+    # list under another key ('list' object has no attribute 'get' ended five
+    # runs of DimeHorizon with no Short).
+    if isinstance(raw, dict):
+        raw = raw.get("names") or next((v for v in raw.values() if isinstance(v, list)), [])
+    if not isinstance(raw, list):
+        raw = []
+    names = [str(item.get("name") if isinstance(item, dict) else item).strip() for item in raw]
+    names = [name for name in names if name and name != "None"]
     _SUGGESTED[channel.id] = names
     return names
 
@@ -385,6 +430,9 @@ def next_article(channel: Channel, long_form: bool = False) -> Article:
                 article = fetch_article(name, long_form, _documentary(channel, long_form))
             except Exception as exc:
                 print(f"[verified_facts] {channel.id}: skipping {name} ({exc})")
+                reason = str(exc).lower()
+                if "no wikipedia article" in reason or "too short" in reason:
+                    mark_unusable(channel.id, long_form, name)
                 continue
             if article.title.lower() not in used:
                 return article
@@ -779,7 +827,7 @@ def write_next_lesson(channel: Channel, scenes: int, long_form: bool,
             # Not counted as a failure: the next person is simply taken.
             print(f"[verified_facts] {channel.id}: {article.title} is already on the channel "
                   f"('{covered[:60]}'); taking the next subject")
-            _FAILED.setdefault((channel.id, long_form), set()).add(article.title.lower())
+            mark_unusable(channel.id, long_form, article.title)
             continue
         failures += 1
         try:

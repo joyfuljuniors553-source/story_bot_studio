@@ -965,9 +965,9 @@ def generate_genre_topics(channel: Channel, count: int = 5, scenes: int = SHORT_
                 print(f"[genre_topics] {channel.id}: '{one.get('title')}' repeats '{earlier}'; skipped")
                 existing_titles.append(str(one.get("title") or ""))
                 if one.get("source_title"):
-                    from .verified_facts import _FAILED
+                    from .verified_facts import mark_unusable
 
-                    _FAILED.setdefault((channel.id, False), set()).add(str(one["source_title"]).lower())
+                    mark_unusable(channel.id, False, str(one["source_title"]))
                 continue
         source = str(one.get("source_title") or "").lower()
         if source and any(str(v.get("source_title") or "").lower() == source for v in lessons.values()):

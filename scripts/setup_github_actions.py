@@ -34,9 +34,16 @@ def _gh() -> str:
 
 
 def _check_auth(gh: str) -> None:
-    result = subprocess.run([gh, "auth", "status"], capture_output=True, text=True)
-    if result.returncode != 0:
+    # `gh auth status` fails as soon as ANY saved account's token has expired,
+    # even when the account in use is fine; ask for a working token instead.
+    result = subprocess.run([gh, "auth", "token"], capture_output=True, text=True)
+    if result.returncode != 0 or not result.stdout.strip():
         raise SystemExit("Not signed in to GitHub. Run:  gh auth login")
+
+
+def _owner_signed_in(gh: str, owner: str) -> bool:
+    result = subprocess.run([gh, "auth", "token", "-u", owner], capture_output=True, text=True)
+    return result.returncode == 0 and bool(result.stdout.strip())
 
 
 def _repo_env(gh: str) -> tuple[list[str], dict]:
@@ -84,7 +91,12 @@ def main() -> None:
         input=blob, text=True, cwd=ROOT, capture_output=True, env=env,
     )
     if result.returncode != 0:
-        raise SystemExit(f"gh secret set failed:\n{result.stderr.strip()}")
+        owner = repo_args[1].split("/")[0] if repo_args else ""
+        hint = ""
+        if owner and not _owner_signed_in(gh, owner):
+            hint = (f"\nOnly the repository's owner can set its secrets. Sign in to GitHub CLI as "
+                    f"{owner} too (gh auth login, with {owner} open in the browser), then press it again.")
+        raise SystemExit(f"gh secret set failed:\n{result.stderr.strip()}{hint}")
 
     print("Done.\n")
     print("GitHub can now build and upload the daily videos on its own.")

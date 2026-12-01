@@ -1,6 +1,8 @@
 """Dashboard page for the Video QA gate: reports, storyboards, Approve / Reject."""
 from __future__ import annotations
 
+import json
+
 from flask import flash, redirect, render_template_string, request, url_for
 
 from . import video_qa
@@ -23,7 +25,8 @@ QA_PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewpo
   {% with messages = get_flashed_messages(with_categories=true) %}{% for cat, m in messages %}<div class="flash {{cat}}">{{m}}</div>{% endfor %}{% endwith %}
   <h2>Video QA · {{ch.name}}</h2>
   <div class="muted">Every rendered video is checked before it can be published. <b>Blocked</b>: never published anywhere and cannot be approved. <b>Held</b>: waits for your Approve / Reject. <b>Pass</b>: goes out normally.</div>
-  {% if not reports %}<div class="card qa-card">No QA reports yet for this channel.</div>{% endif %}
+  {% macro r_list(reports, where) %}
+  {% if not reports %}<div class="card qa-card">{{ 'No QA reports yet for this channel.' if where == 'local' else 'Nothing loaded yet: press the button above.' }}</div>{% endif %}
   {% for r in reports %}
   <div class="card qa-card">
     <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
@@ -32,7 +35,8 @@ QA_PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewpo
         <div class="ev">{{r.content_type}} · video #{{r.video_id or '—'}} · {{r.job_id}} · {{r.created_at|localdt if r.created_at else ''}}
           · critical {{r.counts.critical}} · review {{r.counts.review}} · major {{r.counts.major}} · minor {{r.counts.minor}}
           {% if r.decision %} · <b>{{r.decision}}</b> {{r.decided_at|localdt if r.decided_at else ''}}{% endif %}</div></div>
-      {% if r.verdict == 'review' and not r.decision and r.video_id %}
+      {% if r.verdict == 'review' and not r.decision and r.video_id and where == 'github' %}<span class="ev">Approve / Reject on Telegram</span>{% endif %}
+      {% if r.verdict == 'review' and not r.decision and r.video_id and where == 'local' %}
       <div class="row" style="gap:8px">
         <form method="post" action="/qa/decide"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{r.video_id}}"><input type="hidden" name="decision" value="approve"><button class="green sm" type="submit">Approve &amp; upload</button></form>
         <form method="post" action="/qa/decide" onsubmit="return confirm('Reject this video? It will never be published.')"><input type="hidden" name="channel" value="{{ch.id}}"><input type="hidden" name="id" value="{{r.video_id}}"><input type="hidden" name="decision" value="reject"><button class="ghost sm" type="submit">Reject</button></form>
@@ -54,6 +58,13 @@ QA_PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewpo
     </details>
   </div>
   {% endfor %}
+  {% endmacro %}
+  <div class="row" style="justify-content:space-between;align-items:center;gap:10px;margin-top:14px"><h3 style="margin:0">☁️ GitHub runs</h3>
+  <div class="row" style="gap:8px;align-items:center"><span class="ev">{% if gh_loaded %}loaded {{gh_loaded|localdt}}{% else %}not loaded yet{% endif %}</span>
+  <form method="post" action="/qa/load-github"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit">GitHub ka haal load karo</button></form></div></div>
+  {{ r_list(gh_reports, 'github') }}
+  <h3 style="margin-top:18px">💻 Is PC par</h3>
+  {{ r_list(reports, 'local') }}
 </div></body></html>"""
 
 
@@ -62,7 +73,30 @@ def register(app, *, current_channel, load_channels, page_style, start_job) -> N
     def qa_page():
         ch = current_channel()
         reports = video_qa.list_reports(ch.id, limit=60)
-        return render_template_string(QA_PAGE, ch=ch, channels=load_channels(), reports=reports, style=page_style())
+        from . import github_state
+
+        gh_reports = []
+        for row in github_state.rows("SELECT job_id, video_id, verdict, decision, decided_at, report_json FROM qa_reports "
+                                     "WHERE channel = ? ORDER BY created_at DESC LIMIT 60", (ch.id,)):
+            try:
+                report = json.loads(row.pop("report_json"))
+            except Exception:
+                continue
+            report.update(row)
+            gh_reports.append(report)
+        return render_template_string(QA_PAGE, ch=ch, channels=load_channels(), reports=reports, style=page_style(),
+                                      gh_reports=gh_reports, gh_loaded=github_state.loaded_at())
+
+    @app.post("/qa/load-github")
+    def qa_load_github():
+        from . import github_state
+
+        ch = current_channel()
+        try:
+            flash(github_state.refresh(), "ok")
+        except Exception as exc:
+            flash(f"Not loaded: {exc}", "error")
+        return redirect(url_for("qa_page", channel=ch.id))
 
     @app.post("/qa/decide")
     def qa_decide():

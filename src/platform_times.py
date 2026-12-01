@@ -79,7 +79,7 @@ def platform_timeline(v, socials: dict, social_cfg: dict, upload_pause) -> list[
                 steps.append({"state": "fail", "text": "Failed: " + str(item.get("error") or "")[:90],
                               "when": item["updated_at"]})
         elif cfg.get("configured") and cfg.get("auto_upload"):
-            if status in ("quality_failed", "duplicate_blocked", "files_lost", "awaiting_approval"):
+            if status in ("quality_failed", "duplicate_blocked", "files_lost", "awaiting_approval", "qa_review"):
                 continue
             steps.append({"state": "wait", "text": "Not posted yet · posts with YouTube at",
                           "when": v["publish_at"] or next_try})

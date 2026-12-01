@@ -39,6 +39,12 @@ def _words(text: str) -> list[str]:
 
 # ------------------------------------------------------------------ plan
 
+def _direction() -> str:
+    from .thumbnails import design_direction
+
+    return design_direction()
+
+
 def plan_for(title: str) -> dict:
     """{top, white, gold, words[3], scene} from one AI call; a question title stays a question."""
     from .genre_topics import _script_json
@@ -48,6 +54,7 @@ def plan_for(title: str) -> dict:
             "You design a YouTube thumbnail for a natural-history documentary "
             "(prehistoric animals, Ice Age, human origins, ancient worlds).\n"
             f"Video title: {title}\n"
+            + _direction() +
             'Return ONLY JSON: {"top": str, "white": str, "gold": str, "words": [str, str, str], "scene": str}\n'
             "- top: 'THE' when the headline reads 'THE ...', else ''.\n"
             "- white: 1-2 words of the headline (e.g. 'ICE AGE', 'DINOSAURS:').\n"
@@ -104,13 +111,18 @@ def _fallback(w: int, h: int, spec: dict) -> Image.Image:
     return _gradient((w, h), [[0, pal["navy"]], [55, pal["storm_blue"]], [100, pal["sunset"]]]).convert("RGB")
 
 
-def backdrop(plan: dict, w: int, h: int, spec: dict, area: str, work: Path, vertical: bool) -> Image.Image:
+def backdrop(plan: dict, w: int, h: int, spec: dict, area: str, work: Path, vertical: bool,
+             reuse_scene: bool = False) -> Image.Image:
     prompt = (
         f"{plan['scene']}. Composition: {area}. Photorealistic cinematic natural-history documentary "
         "poster art, dark dramatic deep blue storm clouds, warm amber sunset light, icy blue shadows, "
         "rich detail, sharp focus on the subject. ONE single continuous photograph with one animal of the main kind in front, "
         "not a collage, no split panels, no duplicate animals side by side. No text, no letters, no logos, no frame, no border."
     )
+    cached = work / "earth_scene.jpg"
+    if reuse_scene and cached.is_file():
+        # Thumbnail Studio's "Redraw with my text": the same picture, no new AI image.
+        return _cover(Image.open(cached).convert("RGB"), w, h)
     try:
         from .image_assets import generate_cloudflare_image
         from .thumbnails import cloudflare_thumbnail_ready
@@ -119,8 +131,12 @@ def backdrop(plan: dict, w: int, h: int, spec: dict, area: str, work: Path, vert
             out = generate_cloudflare_image(prompt, work / "earth_scene.jpg", landscape=not vertical)
             return _cover(Image.open(out).convert("RGB"), w, h)
     except Exception as exc:
-        print(f"[earth-thumb] scene not generated ({exc}); plain sky instead")
-    return _fallback(w, h, spec)
+        print(f"[earth-thumb] scene not generated ({exc})")
+    # A card without a picture is never made: the video waits for the image services.
+    from .thumbnail_check import ThumbnailNotReady
+
+    raise ThumbnailNotReady("no picture could be made (the image services are out of quota or down); "
+                            "the video waits and its thumbnail is made again on a later run")
 
 
 def grade(img: Image.Image, spec: dict, seed: int) -> Image.Image:
@@ -221,7 +237,8 @@ def _short_lines(plan: dict) -> list[tuple[str, str]]:
     return [(first, "ice"), (plan["gold"], "gold")]
 
 
-def compose(title: str, output_path: Path, channel, vertical: bool = False, plan: dict | None = None) -> Path:
+def compose(title: str, output_path: Path, channel, vertical: bool = False, plan: dict | None = None,
+            reuse_scene: bool = False) -> Path:
     channel_id = str(getattr(channel, "id", "") or "")
     spec = load_spec(channel_id)
     if not spec or spec.get("design") != "earth_poster":
@@ -231,10 +248,16 @@ def compose(title: str, output_path: Path, channel, vertical: bool = False, plan
     work = output_path.parent
     work.mkdir(parents=True, exist_ok=True)
     plan = plan or plan_for(title)
+    try:
+        import json as _json
+
+        (work / "earth_plan.json").write_text(_json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
     print(f"[earth-thumb] {plan['top']} {plan['white']} / {plan['gold']} · {' • '.join(plan['words'])} "
           f"· scene: {plan['scene'][:60]}")
     seed = sum(map(ord, title))
-    canvas = grade(backdrop(plan, w, h, spec, fmt["subject_area"], work, vertical), spec, seed).convert("RGBA")
+    canvas = grade(backdrop(plan, w, h, spec, fmt["subject_area"], work, vertical, reuse_scene), spec, seed).convert("RGBA")
     draw_border(canvas, spec, fmt)
     draw_logo(canvas, channel_id, fmt)
 

@@ -240,17 +240,46 @@ def _kids_short_title(lesson: Lesson, labels: list[str]) -> str:
     return f"{challenge} | {lesson.title}"[:100]
 
 
-def build_metadata(lesson: Lesson, channel=None, content_type: str = "short") -> dict[str, object]:
-    metadata = _build_metadata(lesson, channel, content_type)
+def chapter_lines(timings: list[dict] | None, max_chapters: int = 20) -> list[str]:
+    """YouTube chapters from the real scene starts written at render time.
+
+    The first chapter is 0:00; each later one sits exactly on a scene start, at
+    least 10 seconds after the previous chapter (more on a long video, so there
+    are at most `max_chapters`). YouTube ignores fewer than three chapters, so
+    then none are written. No timings: no chapters, never guessed ones.
+    """
+    rows = [row for row in (timings or []) if row.get("start") is not None]
+    if not rows:
+        return []
+    total = float(rows[-1].get("start") or 0) + float(rows[-1].get("duration") or 0)
+    gap = max(10.0, total / max_chapters)
+    lines: list[str] = []
+    last: int | None = None
+    for row in rows:
+        seconds = 0 if last is None else int(float(row["start"]))
+        if last is not None and seconds - last < gap:
+            continue
+        stamp = (f"{seconds // 3600}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}" if seconds >= 3600
+                 else f"{seconds // 60}:{seconds % 60:02d}")
+        label = " ".join(str(row.get("label") or f"Part {row.get('scene')}").split())[:60]
+        lines.append(f"{stamp} {label}")
+        last = seconds
+    return lines if len(lines) >= 3 else []
+
+
+def build_metadata(lesson: Lesson, channel=None, content_type: str = "short",
+                   timings: list[dict] | None = None) -> dict[str, object]:
+    metadata = _build_metadata(lesson, channel, content_type, timings)
     from .language import channel_language
 
     metadata["language"] = channel_language(channel) if channel is not None else "en"
     return metadata
 
 
-def _build_metadata(lesson: Lesson, channel=None, content_type: str = "short") -> dict[str, object]:
+def _build_metadata(lesson: Lesson, channel=None, content_type: str = "short",
+                    timings: list[dict] | None = None) -> dict[str, object]:
     if content_type == "long":
-        return _long_metadata(lesson, channel)
+        return _long_metadata(lesson, channel, timings)
     # Non-kids genre channels get their own SEO; kids keeps the original output.
     if channel is not None and not getattr(channel, "builtin", False):
         return _genre_metadata(lesson, channel)
@@ -288,7 +317,7 @@ def _build_metadata(lesson: Lesson, channel=None, content_type: str = "short") -
     return {"title": title[:TITLE_LIMIT], "description": description, "tags": tags}
 
 
-def _long_metadata(lesson: Lesson, channel=None) -> dict[str, object]:
+def _long_metadata(lesson: Lesson, channel=None, timings: list[dict] | None = None) -> dict[str, object]:
     genre = getattr(channel, "genre", "kids")
     if genre == "trending":
         return _news_metadata(lesson, channel, "long")
@@ -300,15 +329,13 @@ def _long_metadata(lesson: Lesson, channel=None) -> dict[str, object]:
     core = _with_urdu(channel, list(getattr(channel, "keywords", ()) or ()) or _GENRE_KEYWORDS.get(genre, [genre]))
     title = _seo_title(clean_title, f"| {suffix or genre.title() + ' Video'}", _title_keywords(channel, core))
 
-    chapter_step = max(10, int(300 / max(1, len(labels))))
-    chapters = [
-        f"{(index * chapter_step) // 60}:{(index * chapter_step) % 60:02d} {label}"
-        for index, label in enumerate(labels)
-    ]
+    # Chapters only from the real scene timings (fixed intervals pointed at
+    # the wrong moments of the video).
+    chapters = chapter_lines(timings)
     description = _assemble_description([
         lesson.intro or f"Enjoy this complete {genre} video: {clean_title}.",
         (STORY_MARKER, _story_body(lesson, skip_intro=True)),
-        "Chapters:\n" + "\n".join(chapters),
+        ("Chapters:\n" + "\n".join(chapters)) if chapters else "",
         "In this video:\n" + "\n".join(f"- {label}" for label in labels[:20]),
         _keyword_line(core[:5] + keywords[:5]),
         f"Subscribe for a full-length {genre} video every week.",

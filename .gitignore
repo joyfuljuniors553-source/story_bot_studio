@@ -91,3 +91,7 @@ data/brand/*/youtube.json
 data/competitor_report.json
 data/music/.beat_strength.json
 data/unusable_subjects.json
+
+# Remotion packages (npm ci) and renders
+remotion/node_modules/
+remotion/out/

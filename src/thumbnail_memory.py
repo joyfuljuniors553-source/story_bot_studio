@@ -116,6 +116,16 @@ def remember(video_id: str, card: Path, token_file: Path | None = None, channel_
     return ""
 
 
+def video_on_login_channel(channel, video_id: str) -> bool:
+    """True only when YouTube says the video belongs to the channel this login manages."""
+    from .youtube_upload import _youtube
+
+    youtube = _youtube(channel.client_secret_path, channel.token_path)
+    mine = youtube.channels().list(part="id", mine=True).execute().get("items") or []
+    items = youtube.videos().list(part="snippet", id=video_id).execute().get("items") or []
+    return bool(mine and items and items[0]["snippet"].get("channelId") == mine[0]["id"])
+
+
 def known(video_id: str) -> bool:
     with _conn() as conn:
         return conn.execute("SELECT 1 FROM thumb_memory WHERE video_id = ?", (video_id,)).fetchone() is not None
@@ -165,6 +175,8 @@ def check(video_id: str, channel, fix: bool = True) -> tuple[str, str]:
             return "gave_up", f"still another picture after {sets} sets"
         if not fix:
             return "waiting", "another picture shown (check only)"
+        if not video_on_login_channel(channel, video_id):
+            return "error", "the video is not on this login's YouTube channel; card not set"
         from .youtube_upload import set_thumbnail
 
         set_thumbnail(video_id, path, attempts=2, client_secret_file=channel.client_secret_path,

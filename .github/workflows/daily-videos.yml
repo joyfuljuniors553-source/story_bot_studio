@@ -98,6 +98,23 @@ jobs:
           python -m pip install --upgrade pip -q
           pip install -q -r requirements.txt
 
+      # Remotion draws the motion graphics (src/motion_graphics.py): Node, its
+      # packages, and the headless Chrome it renders with. A failure here only
+      # means videos without the overlays.
+      - name: Set up Node for motion graphics
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: remotion/package-lock.json
+
+      - name: Install Remotion
+        continue-on-error: true
+        working-directory: remotion
+        run: |
+          npm ci --no-audit --no-fund
+          npx remotion browser ensure
+
       # rembg's cut-out model (~180 MB) for the true-story thumbnails, kept between runs.
       - name: Cache the cut-out model
         uses: actions/cache@v4
@@ -118,6 +135,12 @@ jobs:
 
       - name: Show what each channel is allowed to upload today
         run: python -m src.cli quota-status
+
+      # The owner's Approve / Reject presses on Telegram since the last run; an
+      # approved video then uploads in this run (retry-uploads below).
+      - name: Read Telegram approvals
+        continue-on-error: true
+        run: python -m src.cli telegram
 
       # The long video first: it matters most, and it is then never squeezed
       # out by the Shorts if a run gets long or the upload budget runs low.
@@ -166,6 +189,29 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python -m src.cli reapply-thumbnails
+
+      # Channel Guardian: health, stuck videos, thumbnails (at most 3 fixes a
+      # channel a day), analytics, new comments, competitor hits. GUARDIAN=off
+      # (a repository variable) switches it off.
+      - name: Channel Guardian
+        if: ${{ always() && vars.GUARDIAN != 'off' }}
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GUARDIAN: ${{ vars.GUARDIAN }}
+        run: python -m src.cli guardian
+
+      # Autopilot: SEO on the weakest videos, one new thumbnail, filler cleanup,
+      # and last week's changes measured. Off unless the AUTOPILOT variable is
+      # set (all, seo or thumbnails); AUTOPILOT_SKIP lists channels to leave alone.
+      - name: Autopilot
+        if: ${{ always() && env.UPLOAD != 'false' && vars.AUTOPILOT != '' }}
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          AUTOPILOT: ${{ vars.AUTOPILOT }}
+          AUTOPILOT_SKIP: ${{ vars.AUTOPILOT_SKIP }}
+        run: python -m src.cli autopilot
 
       # Every connected channel, every video of the last week (Shorts and long,
       # also ones uploaded by hand): a video that YouTube still shows without a
@@ -248,5 +294,10 @@ jobs:
           path: |
             runs/**/video.mp4
             runs/**/thumbnail.jpg
+            runs/**/metadata.json
+            runs/**/qa_report.json
+            runs/**/scene_timings.json
+            runs/**/subtitles.srt
+            runs/**/reedit_state.json
           retention-days: 7
           if-no-files-found: ignore

@@ -240,6 +240,69 @@ def upload_video(video_path: Path, thumbnail_path: Path, metadata: dict[str, obj
     return video_url
 
 
+TITLE_LIMIT = 100
+TAGS_CHAR_LIMIT = 500
+
+
+def check_snippet_limits(title: str | None = None, description: str | None = None,
+                         tags: list[str] | None = None) -> list[str]:
+    """YouTube's own limits for a video's title, description and tags; [] when fine."""
+    problems: list[str] = []
+    if title is not None:
+        if not title.strip():
+            problems.append("title is empty")
+        if len(title) > TITLE_LIMIT:
+            problems.append(f"title is {len(title)} characters (limit {TITLE_LIMIT})")
+        if "<" in title or ">" in title:
+            problems.append("title may not contain < or >")
+    if description is not None and len(description.encode("utf-8")) > 5000:
+        problems.append(f"description is {len(description.encode('utf-8'))} bytes (limit 5000)")
+    if tags is not None:
+        if any(not isinstance(tag, str) for tag in tags):
+            problems.append("every tag must be text")
+        else:
+            # YouTube counts a tag with a space as if it were quoted (+2).
+            used = sum(len(t) + (2 if " " in t else 0) for t in tags) + max(0, len(tags) - 1)
+            if used > TAGS_CHAR_LIMIT:
+                problems.append(f"tags use {used} characters (limit {TAGS_CHAR_LIMIT})")
+            if any("<" in t or ">" in t for t in tags):
+                problems.append("tags may not contain < or >")
+    return problems
+
+
+def update_snippet(channel, video_id: str, title: str | None = None, description: str | None = None,
+                   tags: list[str] | None = None) -> dict:
+    """Change an uploaded video's title / description / tags on YouTube.
+
+    The current snippet is read first so the category and anything not being
+    changed stay as they are. Raises ValueError when YouTube's limits are broken.
+    """
+    problems = check_snippet_limits(title, description, tags)
+    if problems:
+        raise ValueError("; ".join(problems))
+    if not can_update(channel.token_path):
+        raise RuntimeError("this channel's YouTube login cannot change a video after upload; reconnect it")
+    youtube = _youtube(channel.client_secret_path, channel.token_path)
+    items = youtube.videos().list(part="snippet", id=video_id).execute().get("items") or []
+    if not items:
+        raise LookupError(f"video {video_id} is not on this login's channel")
+    snippet = items[0]["snippet"]
+    body = {"title": snippet.get("title"), "description": snippet.get("description", ""),
+            "categoryId": snippet.get("categoryId") or str(getattr(channel, "category_id", "22")),
+            "tags": snippet.get("tags") or []}
+    for key in ("defaultLanguage", "defaultAudioLanguage"):
+        if snippet.get(key):
+            body[key] = snippet[key]
+    if title is not None:
+        body["title"] = title
+    if description is not None:
+        body["description"] = youtube_description(description)
+    if tags is not None:
+        body["tags"] = list(tags)
+    youtube.videos().update(part="snippet", body={"id": video_id, "snippet": body}).execute()
+    return {"title": body["title"], "description": body["description"], "tags": body["tags"]}
+
+
 def _set_status(youtube, video_id: str, status: dict[str, object]) -> None:
     youtube.videos().update(part="status", body={"id": video_id, "status": status}).execute()
 

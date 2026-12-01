@@ -279,6 +279,7 @@ def resolve_scene_image(
     channel=None,
     require_real_image: bool = True,
     landscape: bool = False,
+    allow_stock: bool = True,
 ) -> Path:
     """Generate and atomically claim image bytes that no earlier video used."""
     channel_id = getattr(channel, "id", "kids") if channel is not None else "kids"
@@ -299,7 +300,7 @@ def resolve_scene_image(
         fresh = run_dir / "gen" / f"{stem}_fresh_{attempt}{suffix}"
         try:
             generated = generate_fresh_image(
-                scene, fresh, channel, landscape=landscape,
+                scene, fresh, channel, landscape=landscape, allow_stock=allow_stock,
             )
             if wanted_count:
                 generated = compose_counting_image(

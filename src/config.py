@@ -16,6 +16,31 @@ else:
 load_dotenv(ROOT / ".env")
 
 
+def _wait_for_the_database() -> None:
+    """Every sqlite connection in the bot waits up to 30 s for a lock (not 5 s).
+
+    The dashboard reads the database while jobs (uploads, the Guardian, the
+    autopilot) write to it; with sqlite's default 5 s a page failed with
+    "database is locked" whenever a write took a little longer. Set once here,
+    since every module imports config first.
+    """
+    import sqlite3
+
+    if getattr(sqlite3.connect, "_waits", False):
+        return
+    plain = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        kwargs.setdefault("timeout", 30)
+        return plain(*args, **kwargs)
+
+    connect._waits = True
+    sqlite3.connect = connect
+
+
+_wait_for_the_database()
+
+
 def _resolve_bin(env_val: str | None, exe_name: str) -> str:
     """Prefer a valid env path, then a bundled bin/ next to the app, then PATH."""
     if env_val and Path(env_val).exists():

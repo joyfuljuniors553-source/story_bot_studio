@@ -3551,6 +3551,32 @@ def _daily_automation_check():
         timer.daemon = True
         timer.start()
 
+# ---------- Errors: write the full traceback down, show its last line ----------
+@app.errorhandler(Exception)
+def _dashboard_error(exc):
+    import traceback
+
+    from werkzeug.exceptions import HTTPException
+
+    if isinstance(exc, HTTPException):
+        return exc
+    text = traceback.format_exc()
+    try:
+        log_dir = settings.root / "logs"
+        log_dir.mkdir(exist_ok=True)
+        with (log_dir / "dashboard_errors.log").open("a", encoding="utf-8") as handle:
+            handle.write(f"\n===== {datetime.now().isoformat(timespec='seconds')} {request.method} {request.full_path}\n{text}")
+    except Exception:
+        pass
+    print(text)
+    last = (text.strip().splitlines() or ["unknown error"])[-1]
+    from html import escape as _escape
+
+    return (f"<h2>Dashboard error</h2><p><code>{_escape(last)}</code></p>"
+            "<p>The full details are in <code>logs/dashboard_errors.log</code>. "
+            "<a href='/'>Back to the dashboard</a></p>"), 500
+
+
 # ---------- Phone notifications (Telegram) ----------
 def _set_env(values: dict[str, str]) -> None:
     """Write KEY=value lines into .env (replacing existing ones) and apply them now."""

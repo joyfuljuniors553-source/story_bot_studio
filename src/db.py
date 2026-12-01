@@ -54,10 +54,16 @@ def connect() -> sqlite3.Connection:
         conn.execute("ALTER TABLE videos ADD COLUMN upload_started_at TEXT")
     if "is_daily" not in cols:
         conn.execute("ALTER TABLE videos ADD COLUMN is_daily INTEGER NOT NULL DEFAULT 0")
-    conn.execute(
-        "UPDATE videos SET content_type = 'long' "
-        "WHERE topic LIKE 'long_%' AND COALESCE(content_type, 'short') != 'long'"
-    )
+    # Only write when a row needs it: a write on every connect took the
+    # database's write lock for every page view, and a page then failed with
+    # "database is locked" while a job was writing.
+    if conn.execute(
+        "SELECT 1 FROM videos WHERE topic LIKE 'long_%' AND COALESCE(content_type, 'short') != 'long' LIMIT 1"
+    ).fetchone():
+        conn.execute(
+            "UPDATE videos SET content_type = 'long' "
+            "WHERE topic LIKE 'long_%' AND COALESCE(content_type, 'short') != 'long'"
+        )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS publish_slots (

@@ -1046,7 +1046,7 @@ def social_settings_route():
             from src.page_posts import welcome_after_connect
 
             welcome = welcome_after_connect(ch.id)
-        flash(f"✅ {label} connected: {name} ({ch.name}).{welcome} Ab Overview mein Send to GitHub dabayein.", "ok")
+        flash(f"✅ {label} connected: {name} ({ch.name}).{welcome} Ab Connections mein Send to GitHub dabayein.", "ok")
     except Exception as exc:
         social_accounts.mark_verified(ch.id, platform, "")
         hint = ""
@@ -2722,7 +2722,8 @@ PAGE = r"""
   <section class="dash-section" id="section-connections">
   <div class="section-head"><h2>Connections</h2><div class="muted">{{ch.name}}: kaun sa account juda hai aur kya khud post hota hai</div></div>
   {{ connection_cards() }}
-  <div class="hint" style="margin:-6px 0 14px">Koi setting ya login badla? Overview &rarr; Setup mein <b>Send to GitHub</b> dabayein, warna roz ka GitHub run purani settings se chalega.</div>
+  <form method="post" action="/github-sync" class="row" style="gap:10px;align-items:center;margin:-6px 0 14px"><input type="hidden" name="channel" value="{{ch.id}}">
+    <button class="ghost sm" type="submit">⬆ Send to GitHub</button><span class="hint">Koi setting ya login badla? Yeh dabayein, warna roz ka GitHub run purani settings se chalega.</span></form>
   <div class="card">
     <div class="row" style="justify-content:space-between"><div><strong>Platform settings</strong><div class="hint">Upar platform chunein. Yeh settings sirf {{ch.name}} ki hain. Keys/tokens isi PC par rehte hain aur dobara nazar nahi aate.</div></div><span class="scope">{{ch.name}} only</span></div>
     <div class="platform-tabs">

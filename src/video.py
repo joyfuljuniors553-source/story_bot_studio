@@ -46,7 +46,9 @@ def validate_rendered_video(video_path: Path, content_type: str = "short") -> No
         capture_output=True,
         text=True,
     )
-    streams = {line.strip() for line in result.stdout.splitlines() if line.strip()}
+    # Only the first field: a stream with side data (an ICC colour profile from a
+    # scene picture) is printed as "video," and a finished video was refused.
+    streams = {line.strip().split(",")[0] for line in result.stdout.splitlines() if line.strip()}
     if "video" not in streams:
         raise RuntimeError(f"Rendered video has no video stream: {video_path}")
     if "audio" not in streams:
@@ -814,7 +816,10 @@ def render_video(lesson: Lesson, audio_path: Path, output_path: Path, run_dir: P
             print(f"[video] preview skipped ({exc})")
         if animated:
             # The opener replaces scene 1's picture, so the animated hook goes
-            # over the finished video's first seconds instead.
+            # over the finished video's first seconds instead. The video was
+            # just joined afresh, so an earlier render's marker (a resumed run,
+            # a Video QA re-edit) must not stop the hook from going on again.
+            (Path(run_dir) / "motion" / "video_hook.done").unlink(missing_ok=True)
             hook_over(result, run_dir, question or lesson.title, lesson, channel, content_type)
     return result
 
@@ -881,7 +886,10 @@ def add_preview(video_path: Path, run_dir: Path, title: str, first_seconds: floa
     starts = [first_seconds + usable * (i + 0.5) / shots for i in range(shots)]
     W, H = _dimensions(content_type)
     # Where the karaoke captions sit (_write_karaoke_ass: bottom-aligned, MarginV).
-    zone_y, zone_h = (int(H * 0.60), int(H * 0.20)) if content_type == "short" else (int(H * 0.72), int(H * 0.25))
+    # A Short's karaoke lines reach down to about 96% of the frame; a zone that
+    # stopped at 80% left other scenes' captions readable under the opener.
+    zone_y = int(H * 0.60) if content_type == "short" else int(H * 0.72)
+    zone_h = H - zone_y
     clean = (question or _re.sub(r"\s*\|.*$", "", str(title or ""))).strip().upper()
     width = 18 if content_type == "short" else 36
     title_file = run_dir / "preview_title.txt"
@@ -900,11 +908,12 @@ def add_preview(video_path: Path, run_dir: Path, title: str, first_seconds: floa
     parts.append(
         "".join(f"[c{i}]" for i in range(shots)) + f"concat=n={shots}:v=1:a=0,split[m][z]"
     )
-    # Blurred, with edges that fade out (no hard band).
-    feather = zone_h // 4
+    # Blurred down to the frame's bottom edge; only the top edge fades in (no
+    # hard band), so the lowest caption line is hidden as well.
+    feather = zone_h // 5
     parts.append(
         f"[z]crop=iw:{zone_h}:0:{zone_y},gblur=sigma=26,format=yuva420p,"
-        f"geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='255*min(1,min(Y,H-1-Y)/{feather})'[zb]"
+        f"geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='255*min(1,Y/{feather})'[zb]"
     )
     if show_title:
         parts.append(

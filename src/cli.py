@@ -84,6 +84,13 @@ def main() -> None:
                      help="Own client_secret file for a separate upload quota (optional)")
 
     sub.add_parser("reapply-thumbnails", help="Set today's thumbnails again on YouTube (end of a daily run).")
+    sub.add_parser("guardian", help="Channel Guardian: watch every channel, fix small things, ask about big ones.")
+    sub.add_parser("telegram", help="Act on the owner's Telegram presses (Approve / Reject, /status).")
+    ap = sub.add_parser("autopilot", help="Daily SEO, thumbnails and description cleanup on every channel.")
+    ap.add_argument("--channel", default="", help="Only this channel.")
+    ap.add_argument("--video", default="", help="Trial on ONE video (with --channel): runs even when AUTOPILOT=off.")
+    ap.add_argument("--what", default="seo", choices=["seo", "thumbnail", "cleanup"],
+                    help="What the one-video trial does.")
     comp = sub.add_parser("competitors", help="Read competitor channels and show their best recent topics.")
     comp.add_argument("--channel", required=True, help="Our channel id.")
     comp.add_argument("--add", default="", help="Comma-separated competitor URLs/@handles to save first.")
@@ -390,6 +397,35 @@ def main() -> None:
         for message in audit(days=int(args.days), fix=str(args.fix).lower() != "false",
                              channel_id=args.channel or None):
             print(message)
+        return
+    elif args.command == "guardian":
+        from .guardian import run
+
+        for note in run():
+            print(note)
+        return
+    elif args.command == "telegram":
+        from .telegram_commands import process
+
+        for note in process():
+            print(note)
+        return
+    elif args.command == "autopilot":
+        from . import autopilot
+        from .channels import get_channel
+
+        if args.video:
+            if not args.channel:
+                raise SystemExit("--video needs --channel")
+            limits = {"seo_limit": 0, "thumb_limit": 0, "cleanup_limit": 0}
+            limits[{"seo": "seo_limit", "thumbnail": "thumb_limit", "cleanup": "cleanup_limit"}[args.what]] = 1
+            notes = autopilot.run_channel(get_channel(args.channel), only_video=args.video, force=True, **limits)
+        elif args.channel:
+            notes = autopilot.run_channel(get_channel(args.channel))
+        else:
+            notes = autopilot.run_all()
+        for note in notes:
+            print(f"[autopilot] {note}")
         return
     elif args.command == "reapply-thumbnails":
         from .pending_uploads import reapply_thumbnails

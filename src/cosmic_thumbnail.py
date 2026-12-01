@@ -34,6 +34,12 @@ def _cap_font(path: Path, cap: int):
 
 # ------------------------------------------------------------------ plan
 
+def _direction() -> str:
+    from .thumbnails import design_direction
+
+    return design_direction()
+
+
 def plan_for(title: str) -> dict:
     """{white, gold, scene}: the headline split in two lines and the space object to paint."""
     from .genre_topics import _script_json
@@ -42,6 +48,7 @@ def plan_for(title: str) -> dict:
         raw = _script_json(
             "You design a YouTube thumbnail for a space documentary.\n"
             f"Video title: {title}\n"
+            + _direction() +
             'Return ONLY JSON: {"white": str, "gold": str, "scene": str}\n'
             "- white: the first headline line, 1-3 words (e.g. 'BLACK HOLES:', 'DO GALAXIES').\n"
             "- gold: the second line, 2-4 words that finish the hook (e.g. 'GATES OF TIME?', "
@@ -89,12 +96,17 @@ def _space(w: int, h: int, spec: dict, seed: int) -> Image.Image:
     return img
 
 
-def backdrop(plan: dict, w: int, h: int, spec: dict, area: str, work: Path, vertical: bool, seed: int) -> Image.Image:
+def backdrop(plan: dict, w: int, h: int, spec: dict, area: str, work: Path, vertical: bool, seed: int,
+             reuse_scene: bool = False) -> Image.Image:
     prompt = (
         f"{plan['scene']}. Composition: {area}. Deep navy-black space, vivid saturated violet, purple and magenta "
         "nebula clouds swirling around it, electric-blue stars, warm golden light on the object, cinematic, "
         "photorealistic astronomy art, high detail. No text, no letters, no logos, no people, no frame, no grid, no straight lines, no user-interface elements."
     )
+    cached = work / "cosmic_scene.jpg"
+    if reuse_scene and cached.is_file():
+        # Thumbnail Studio's "Redraw with my text": the same picture, no new AI image.
+        return _cover(Image.open(cached).convert("RGB"), w, h)
     try:
         from .image_assets import generate_cloudflare_image
         from .thumbnails import cloudflare_thumbnail_ready
@@ -103,8 +115,11 @@ def backdrop(plan: dict, w: int, h: int, spec: dict, area: str, work: Path, vert
             out = generate_cloudflare_image(prompt, work / "cosmic_scene.jpg", landscape=not vertical)
             return _cover(Image.open(out).convert("RGB"), w, h)
     except Exception as exc:
-        print(f"[cosmic-thumb] scene not generated ({exc}); painted space instead")
-    return _space(w, h, spec, seed)
+        print(f"[cosmic-thumb] scene not generated ({exc})")
+    # A card without a picture is never made: the video waits for the image services.
+    from .thumbnail_check import ThumbnailNotReady
+
+    raise ThumbnailNotReady("no picture could be made (the image services are out of quota or down); the video waits and its thumbnail is made again on a later run")
 
 
 def grade(img: Image.Image, spec: dict, vertical: bool, seed: int) -> Image.Image:
@@ -208,7 +223,8 @@ def draw_line(canvas: Image.Image, text: str, spec: dict, fmt: dict, which: str)
 
 # ------------------------------------------------------------------ compose
 
-def compose(title: str, output_path: Path, channel, vertical: bool = False, plan: dict | None = None) -> Path:
+def compose(title: str, output_path: Path, channel, vertical: bool = False, plan: dict | None = None,
+            reuse_scene: bool = False) -> Path:
     channel_id = str(getattr(channel, "id", "") or "")
     spec = load_spec(channel_id)
     if not spec or spec.get("design") != "cosmic_headline":
@@ -219,9 +235,15 @@ def compose(title: str, output_path: Path, channel, vertical: bool = False, plan
     work.mkdir(parents=True, exist_ok=True)
     plan = plan or plan_for(title)
     print(f"[cosmic-thumb] {plan['white']} / {plan['gold']} · scene: {plan['scene'][:70]}")
+    try:
+        import json as _json
+
+        (work / "cosmic_plan.json").write_text(_json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
     seed = sum(map(ord, title))
 
-    canvas = grade(backdrop(plan, w, h, spec, fmt["subject_area"], work, vertical, seed), spec, vertical, seed)
+    canvas = grade(backdrop(plan, w, h, spec, fmt["subject_area"], work, vertical, seed, reuse_scene), spec, vertical, seed)
     canvas = canvas.convert("RGBA")
     draw_border(canvas, spec, fmt)
     draw_badge(canvas, spec, fmt)

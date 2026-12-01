@@ -48,6 +48,12 @@ def stock_video_wanted(channel=None) -> bool:
         return False
     if getattr(channel, "visuals", "") == "stock" or channel_id in settings.stock_video_channels:
         return True
+    # A cartoon channel draws its own doodle scenes and animates them in layers
+    # (animate.py). With STOCK_VIDEO_CHANNELS=all it got real stock footage
+    # instead, and the 2.5D animation never ran. Only naming the channel
+    # explicitly brings footage back.
+    if getattr(channel, "visuals", "") == "cartoon":
+        return False
     kids = channel_id == "kids" or bool(getattr(channel, "made_for_kids", False))
     return "all" in settings.stock_video_channels and not kids
 

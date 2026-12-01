@@ -61,9 +61,20 @@ class Memory(unittest.TestCase):
         with sqlite3.connect(self.db) as conn:
             conn.execute("UPDATE thumb_memory SET set_at = '2026-01-01T00:00:00+00:00'")
         with mock.patch("src.pending_uploads.youtube_shows_card", return_value=False), \
+                mock.patch.object(memory, "video_on_login_channel", return_value=True), \
                 mock.patch("src.youtube_upload.set_thumbnail") as set_again:
             self.assertEqual(memory.check("VID1", CHANNEL)[0], "fixed")
         self.assertEqual(set_again.call_args.kwargs["channel_id"], "quasorynth_space")
+
+    def test_video_on_another_login_is_not_set(self):
+        memory.remember("VID1", self.card, channel_id="quasorynth_space")
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE thumb_memory SET set_at = '2026-01-01T00:00:00+00:00'")
+        with mock.patch("src.pending_uploads.youtube_shows_card", return_value=False), \
+                mock.patch.object(memory, "video_on_login_channel", return_value=False), \
+                mock.patch("src.youtube_upload.set_thumbnail") as set_again:
+            self.assertEqual(memory.check("VID1", CHANNEL)[0], "error")
+        set_again.assert_not_called()
 
     def test_listed_under_another_channel_is_left_alone(self):
         memory.remember("VID1", self.card, channel_id="quasorynth_space")

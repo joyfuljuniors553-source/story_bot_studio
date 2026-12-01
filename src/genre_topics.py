@@ -173,14 +173,14 @@ def _pollinations_text_json(prompt: str) -> dict:
     raise RuntimeError("Pollinations text failed after retries")
 
 
-def _openai_json(prompt: str) -> dict:
+def _openai_json(prompt: str, model: str | None = None) -> dict:
     if not settings.openai_api_key:
         raise RuntimeError("OPENAI_API_KEY not set")
     from openai import OpenAI
 
     client = OpenAI(api_key=settings.openai_api_key)
     response = client.chat.completions.create(
-        model=settings.openai_model,
+        model=model or settings.openai_model,
         response_format={"type": "json_object"},
         messages=[
             {"role": "system", "content": "Return valid JSON only. Follow exact scene and word-count requirements."},
@@ -540,45 +540,12 @@ def _looks_like_instruction_title(title: str) -> bool:
     ))
 
 
-def _crime_long_fallback_rows(subject: str) -> list[dict]:
-    """Coherent, visually concrete fallback when every script API is unavailable."""
-    stages = [
-        ("Manor at Dusk", "the isolated Victorian manor at dusk behind iron gates and misty trees"),
-        ("Detective Arrives", "a professional detective arriving at the manor with a case folder under moody evening light"),
-        ("Sealed Study", "a locked antique study with a heavy wooden door, brass keyhole, and police evidence marker"),
-        ("Silent Clock", "an old grandfather clock stopped at a precise time inside a shadowy manor hallway"),
-        ("Dusty Footprints", "fresh shoeprints crossing a dusty wooden floor toward the locked study"),
-        ("Broken Latch", "close view of a damaged window latch examined with gloved hands and a flashlight"),
-        ("Hidden Letter", "an aged handwritten letter discovered inside a secret drawer beside sealed evidence bags"),
-        ("Witness Interview", "a detective calmly interviewing a worried manor employee in a dim sitting room"),
-        ("Timeline Board", "an investigation board with photographs, clock times, thread, and handwritten evidence notes"),
-        ("Missing Key", "an empty velvet key hook inside the manor office photographed as crime evidence"),
-        ("Garden Path", "a narrow moonlit garden path with one set of footprints leading toward a stone greenhouse"),
-        ("Glasshouse Clue", "a detective finding a dropped silver cufflink on the greenhouse floor under a flashlight"),
-        ("Archive Records", "old property records and floor plans spread across a desk under a focused reading lamp"),
-        ("Secret Passage", "a concealed passage behind a manor bookshelf revealed by the original architectural plan"),
-        ("Second Entrance", "a narrow hidden doorway connecting the passage to the supposedly locked study"),
-        ("Evidence Matches", "gloved investigators comparing the cufflink, key, letter, and footprint photographs"),
-        ("Final Interview", "the detective presenting verified evidence to a tense suspect across an interrogation table"),
-        ("Motive Revealed", "the hidden inheritance letter beside a family photograph and official estate documents"),
-        ("Case Reconstructed", "a clear visual reconstruction of the manor route marked on an architectural floor plan"),
-        ("Mystery Resolved", "the detective leaving the quiet manor at sunrise as police secure the final evidence"),
-    ]
-    rows = []
-    for index, (label, visual) in enumerate(stages, start=1):
-        rows.append({
-            "label": label,
-            "line": (
-                f"In {subject}, part {index} follows the investigation through {label.lower()}, "
-                "where a verified detail reshapes the timeline and helps separate physical evidence from rumor."
-            ),
-            "image_prompt": f"True-crime documentary scene showing {visual}, no text, no poster, no politics, no gore",
-        })
-    return rows
-
-# Room above the per-scene word target for one whole filler sentence (the longest
-# is about 28 words), so a short line can finish its filler instead of losing it.
-_FILLER_SLACK_WORDS = 30
+# A line may run past the per-scene word target by this much before it is cut
+# (only ever at a sentence end).
+_LINE_SLACK_WORDS = 30
+# Below this many narrated words a long draft is not a long video. It is thrown
+# away, never padded: padding put the same stock sentences into every video.
+_LONG_MIN_DRAFT_WORDS = 600
 
 
 def _whole_sentences(text: str, max_words: int) -> str:
@@ -605,89 +572,37 @@ def _whole_sentences(text: str, max_words: int) -> str:
 
 
 def _complete_long_script(raw: dict, channel: Channel, user_prompt: str, scenes: int) -> dict:
-    """Complete short free-provider drafts locally instead of failing a video."""
+    """Tidy a long draft: fix the title, keep at most the target scene count,
+    and cut over-long lines at a sentence end.
+
+    Nothing is ever added. This used to top short drafts up with stock
+    sentences ("This scene also reinforces the central idea of ...") and
+    invented "Part N" scenes, so the same filler was narrated in video after
+    video. A draft too short for a long video now raises, and no video is made.
+    """
     raw = dict(raw or {})
     rows = [dict(row) for row in raw.get("scenes", []) if str(row.get("line", "")).strip()]
-    if is_urdu(channel) and rows:
-        target = max(16, min(24, int(scenes or 20)))
-        generated_title = str(raw.get("title") or "").strip()
-        title = (_story_subject(user_prompt, channel.genre)
-                 if not generated_title or _looks_like_instruction_title(generated_title) else generated_title)
-        raw["title"] = title
-        raw["scenes"] = rows[:target]
-        return raw
     target = max(16, min(24, int(scenes or 20)))
-    words_per_scene = (800 + target - 1) // target
     generated_title = str(raw.get("title") or "").strip()
-    title = _story_subject(user_prompt, channel.genre) if not generated_title or _looks_like_instruction_title(generated_title) else generated_title
-    topic = title
-    crime_fallback = _crime_long_fallback_rows(title) if channel.genre == "crime" else []
-    if not rows and crime_fallback:
-        rows = [dict(row) for row in crime_fallback[:target]]
-    elif not rows:
-        rows = [{
-            "label": "The Beginning",
-            "line": f"Today we explore {topic}, beginning with the most important idea and the setting around it.",
-            "image_prompt": f"A clear visual scene about {topic}",
-        }]
-
-    source = [dict(row) for row in rows]
-    while len(rows) < target:
-        if crime_fallback and len(rows) < len(crime_fallback):
-            rows.append(dict(crime_fallback[len(rows)]))
-            continue
-        base = source[len(rows) % len(source)]
-        number = len(rows) + 1
-        rows.append({
-            "label": f"Part {number}",
-            "line": (
-                f"As {topic} continues, this next moment builds on {base.get('line', '')} "
-                "We look at what changes, why it matters, and how it connects with the main idea before moving forward."
-            ),
-            "image_prompt": base.get("image_prompt") or f"A distinct scene illustrating {topic}, part {number}",
-        })
+    title = (_story_subject(user_prompt, channel.genre)
+             if not generated_title or _looks_like_instruction_title(generated_title) else generated_title)
     rows = rows[:target]
-    if is_urdu(channel):
-        # The filler below is English; an Urdu video keeps the AI's own lines,
-        # even if that makes it a little shorter.
-        raw["title"] = title
-        raw["scenes"] = rows
-        return raw
-
-    genre_tail = {
-        "kids": "Look closely at the details, think about what they teach us, and notice how this example connects to something we may see in everyday life.",
-        "crime": "This detail matters because it changes how the evidence, timeline, and witness accounts fit together, while reminding us to separate verified facts from assumptions.",
-        "horror": "The atmosphere grows more unsettling as small details gain meaning, adding tension without revealing everything too soon and guiding us toward the next discovery.",
-        "love": "This moment reveals more about the characters, their feelings, and the choices shaping their relationship, giving the story warmth and a natural emotional progression.",
-        "motivation": "The lesson becomes practical when we connect it to one clear action, a realistic challenge, and a small step that can be repeated consistently over time.",
-        "trending": "This part matters because it shows how the situation developed, who it affects, and what still remains unconfirmed, so viewers can follow the story without guesswork.",
-    }.get(channel.genre, "This moment adds useful context, explains why the detail matters, and connects it clearly to the next part of the story.")
-
-    for index, row in enumerate(rows, start=1):
-        line = " ".join(str(row.get("line", "")).split())
-        if len(line.split()) < words_per_scene:
-            line = f"{line} {genre_tail}"
-        if len(line.split()) < words_per_scene:
-            line += f" In part {index}, keep the central subject, {topic}, in mind as the explanation continues step by step."
-        # Cut only between sentences. Cutting at an exact word count used to leave
-        # lines such as "This detail matters because it changes how the." that the
-        # narrator then read out half-finished. The slack leaves room for one whole
-        # filler sentence on a short line.
-        row["line"] = _whole_sentences(line, words_per_scene + _FILLER_SLACK_WORDS)
-        row["label"] = str(row.get("label") or f"Part {index}")
-        row["image_prompt"] = str(row.get("image_prompt") or f"A distinct visual scene about {topic}, part {index}")
-
-    total = sum(len(str(row["line"]).split()) for row in rows)
-    index = 0
-    while total < 720:
-        addition = f" This scene also reinforces the central idea of {topic} with a fresh, easy-to-follow detail for the viewer."
-        rows[index % len(rows)]["line"] += addition
-        total += len(addition.split())
-        index += 1
-
+    words_per_scene = (800 + target - 1) // target
+    if not is_urdu(channel):
+        for index, row in enumerate(rows, start=1):
+            row["line"] = _whole_sentences(" ".join(str(row.get("line", "")).split()),
+                                           words_per_scene + _LINE_SLACK_WORDS)
+            row["label"] = str(row.get("label") or f"Part {index}")
+            row["image_prompt"] = str(row.get("image_prompt") or f"A distinct visual scene about {title}, part {index}")
+    total = sum(len(str(row.get("line", "")).split()) for row in rows)
+    if total < _LONG_MIN_DRAFT_WORDS:
+        raise RuntimeError(
+            f"The long script came back with only {total} narrated words in {len(rows)} scenes "
+            f"(at least {_LONG_MIN_DRAFT_WORDS} needed); no video made rather than padding it with filler."
+        )
     raw["title"] = title
-    raw["intro"] = raw.get("intro") or f"Let us begin our complete look at {topic}."
-    raw["outro"] = raw.get("outro") or f"That completes our journey through {topic}."
+    raw["intro"] = str(raw.get("intro") or "")
+    raw["outro"] = str(raw.get("outro") or "")
     raw["scenes"] = rows
     return raw
 
@@ -849,9 +764,8 @@ def _draft_script(channel: Channel, user_prompt: str, scenes: int, long_form: bo
             return raw
     raw = None
     best_candidate = None
-    # Urdu drafts get a second try: the English filler that tops up short
-    # English drafts cannot be used in an Urdu video.
-    for attempt in range(2 if is_urdu(channel) else 1):
+    # A short draft gets a second try (it is never padded; see _complete_long_script).
+    for attempt in range(2 if long_form else 1):
         attempt_prompt = prompt
         if attempt:
             attempt_prompt += (
@@ -884,8 +798,8 @@ def _draft_script(channel: Channel, user_prompt: str, scenes: int, long_form: bo
             # five-minute video out of one filler sentence repeated twenty
             # times, titled with the writing instruction itself, and upload it.
             raise RuntimeError("No script could be written (every script provider failed); no video made.")
-        # Free providers often stop early. Complete the best draft locally so a
-        # valid five-minute job is not discarded only because of word count.
+        # Free providers often stop early: the best draft is used when it is
+        # long enough on its own, and nothing is made when it is not.
         raw = _complete_long_script(raw or best_candidate or {}, channel, user_prompt, scenes)
     if raw is None:
         # Every provider failed. This used to fail later with "NoneType has no 'get'".

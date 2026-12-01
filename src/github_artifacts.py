@@ -20,7 +20,10 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-KEPT_FILES = ("video.mp4", "thumbnail.jpg")
+# metadata.json is what the Video QA gate checked and what is uploaded;
+# qa_report.json and scene_timings.json are its report and storyboard.
+KEPT_FILES = ("video.mp4", "thumbnail.jpg", "metadata.json", "qa_report.json", "scene_timings.json",
+              "subtitles.srt", "reedit_state.json")
 
 
 class _DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):

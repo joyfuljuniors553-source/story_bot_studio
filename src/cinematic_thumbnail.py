@@ -124,13 +124,17 @@ def _sky(w: int, h: int, spec: dict, vertical: bool) -> Image.Image:
     return img.filter(ImageFilter.GaussianBlur(2))
 
 
-def backdrop(plan: dict, w: int, h: int, spec: dict, area: str, work: Path, vertical: bool) -> Image.Image:
+def backdrop(plan: dict, w: int, h: int, spec: dict, area: str, work: Path, vertical: bool,
+             reuse_scene: bool = False) -> Image.Image:
     prompt = (
         f"{plan['scene']}. Cinematic historical documentary matte painting, photorealistic, "
         f"outdoors under a big dramatic sky: luminous teal-blue storm clouds lit from below, a bright warm "
         f"orange sunset glow low on the horizon. Composition: the scene sits in {area}. Deep shadows, film look, high detail. "
         "No portrait, no close-up face, no text, no letters, no logos, no watermark."
     )
+    cached = work / "cinematic_scene.jpg"
+    if reuse_scene and cached.is_file():
+        return _cover(Image.open(cached).convert("RGB"), w, h)
     try:
         from .image_assets import generate_cloudflare_image
         from .thumbnails import cloudflare_thumbnail_ready
@@ -469,7 +473,7 @@ def draw_logo(canvas: Image.Image, channel_id: str, spec: dict, fmt: dict) -> No
 # ------------------------------------------------------------------ compose
 
 def compose(subject: str, photo: Path, output_path: Path, channel, vertical: bool = False,
-            plan: dict | None = None) -> Path:
+            plan: dict | None = None, reuse_scene: bool = False) -> Path:
     channel_id = str(getattr(channel, "id", "") or "")
     spec = load_spec(channel_id)
     if spec is None:
@@ -480,9 +484,15 @@ def compose(subject: str, photo: Path, output_path: Path, channel, vertical: boo
     work.mkdir(parents=True, exist_ok=True)
     plan = plan or plan_for(subject, vertical, spec, fmt["scene_area"])
     print(f"[cinematic-thumb] {plan['name']} · {' • '.join(plan['words'])} · scene: {plan['scene'][:70]}")
+    try:
+        import json as _json
+
+        (work / "cinematic_plan.json").write_text(_json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
     seed = sum(map(ord, subject))
 
-    back = grade_background(backdrop(plan, w, h, spec, fmt["scene_area"], work, vertical), spec, vertical)
+    back = grade_background(backdrop(plan, w, h, spec, fmt["scene_area"], work, vertical, reuse_scene), spec, vertical)
     canvas = back.convert("RGBA")
     place_person(canvas, photo, spec, fmt, work)
     canvas = vignette_and_grain(canvas.convert("RGB"), spec, seed).convert("RGBA")

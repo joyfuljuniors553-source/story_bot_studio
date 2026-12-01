@@ -59,6 +59,18 @@ _DEFAULT_CHAR_WIDTH = 722
 _WIDTH_SAFETY = 1.06
 
 
+import contextvars
+
+# Thumbnail Studio's optional direction ("make it darker, ask a question"), read by
+# every card's planning prompt while a Studio design runs.
+DESIGN_DIRECTION: contextvars.ContextVar[str] = contextvars.ContextVar("design_direction", default="")
+
+
+def design_direction() -> str:
+    text = " ".join(DESIGN_DIRECTION.get().split())[:300]
+    return f"Designer's direction (follow it, but never add a claim the title does not make): {text}\n" if text else ""
+
+
 def text_width_px(text: str, font_size: int) -> float:
     total = sum(_ARIAL_BOLD_WIDTHS.get(char, _DEFAULT_CHAR_WIDTH) for char in text.upper())
     return total / 1000.0 * font_size * _WIDTH_SAFETY
@@ -863,7 +875,7 @@ def _title_layers(lines: list[str], font_size: int, style: dict, font_arg: str,
 
 
 def compose_thumbnail(lesson: Lesson, art_path: Path | None, output_path: Path,
-                      channel=None, content_type: str = "short") -> Path:
+                      channel=None, content_type: str = "short", headline: str | None = None) -> Path:
     """Burn the headline + channel badge onto the artwork at 1280x720."""
     if getattr(channel, "news_thumbnail", False):
         try:
@@ -880,7 +892,14 @@ def compose_thumbnail(lesson: Lesson, art_path: Path | None, output_path: Path,
     is_genre = channel is not None and not getattr(channel, "builtin", False)
     badge_text = (channel.name.upper() if is_genre else "KIDS LEARNING")[:22]
 
-    headline = thumbnail_headline(lesson, channel, content_type)
+    headline = headline or thumbnail_headline(lesson, channel, content_type)
+    try:
+        import json as _json
+
+        output_path.with_name("plain_plan.json").write_text(_json.dumps(
+            {"headline": headline, "art": str(art_path or "")}), encoding="utf-8")
+    except Exception:
+        pass
     lines, font_size = fit_headline(headline)
     # Arial's drawn line box is taller than the nominal font size; ffmpeg's own
     # multi-line spacing is unpredictable, so each line gets its own drawtext at
@@ -943,7 +962,7 @@ def create_thumbnail(lesson: Lesson, image_path: Path | None, output_path: Path,
     """Public entry point used by the pipeline.
 
     Tries topic-specific AI artwork first and falls back to the rendered scene
-    image, then to a plain card. Never raises for an artwork problem.
+    image, Raises ThumbnailNotReady when no picture at all could be made.
     """
     # A picture you dropped in yourself always wins over any generator.
     manual = manual_thumbnail_for(lesson)
@@ -980,26 +999,18 @@ def create_thumbnail(lesson: Lesson, image_path: Path | None, output_path: Path,
     except Exception as exc:  # provider bug must not kill a finished video
         print(f"[thumbnail] artwork step skipped: {exc}")
 
-    offline_path: Path | None = None
-    if art_path is None and not (image_path and Path(image_path).exists()):
-        # Both providers down and no scene image: a generated gradient backdrop
-        # still reads far better than a flat color card.
-        try:
-            from .visuals import create_emergency_scene_image
-
-            offline_path = create_emergency_scene_image(
-                lesson.scenes[0], output_path.with_name("thumbnail_backdrop.jpg"),
-                channel, landscape=True,
-            )
-        except Exception as exc:
-            print(f"[thumbnail] offline backdrop skipped: {exc}")
-
-    # None is the last resort (a plain color card) — never the first thing tried.
-    sources: list[Path | None] = [
-        path for path in (art_path, image_path, offline_path)
+    # Only a real picture makes a card. A gradient or plain-colour card used to
+    # go up when the image services were down; now the video waits instead and
+    # its thumbnail is made again on a later run (thumbnail_check.ensure_ready).
+    sources: list[Path] = [
+        Path(path) for path in (art_path, image_path)
         if path and Path(path).exists()
     ]
-    sources.append(None)
+    if not sources:
+        from .thumbnail_check import ThumbnailNotReady
+
+        raise ThumbnailNotReady("no picture could be made (the image services are out of quota or down); "
+                                "the video waits and its thumbnail is made again on a later run")
     for source in sources:
         try:
             return compose_thumbnail(lesson, source, output_path, channel, content_type)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -342,7 +343,12 @@ _LONG_SECONDS = 180
 
 
 def _title_key(title: object) -> str:
-    return " ".join(re.sub(r"[^\w]+", " ", str(title or "").lower()).split())
+    """A title reduced to what makes it the same video: the "| Channel" suffix,
+    hashtags, emoji and punctuation are dropped, and word order does not count
+    ("Mars Has Ice | Quasorynth #space" == "ice has mars")."""
+    text = str(title or "").split(" | ")[0].lower()
+    text = re.sub(r"#\w+", " ", text)
+    return " ".join(sorted(re.sub(r"[^\w]+", " ", text).split()))
 
 
 def youtube_titles(channel) -> dict[str, str]:
@@ -522,37 +528,65 @@ def _thumbnail_reenabled_at(channel_id: str) -> str | None:
         return None
 
 
-def youtube_shows_card(video_id: str, card: Path) -> bool | None:
+def youtube_picture_urls(video_id: str, short: bool) -> list[str]:
+    """The pictures viewers see, best first. A Short: sardefault (the Shorts
+    shelf), which YouTube does not serve for every Short (404), then
+    maxresdefault, where the tall card sits in the middle. A long video:
+    mqdefault (the grid and search picture)."""
+    base = f"https://i.ytimg.com/vi/{video_id}/"
+    return [base + "sardefault.jpg", base + "maxresdefault.jpg"] if short else [base + "mqdefault.jpg"]
+
+
+def pictures_match(shown, ours) -> bool:
+    """True when YouTube's picture is our card: the shown picture is cut to the
+    card's shape around its centre, both shrunk to a small grey grid and compared."""
+    from PIL import ImageOps
+
+    target = ours.width / ours.height
+    if shown.width / shown.height > target:
+        width = round(shown.height * target)
+        left = (shown.width - width) // 2
+        shown = shown.crop((left, 0, left + width, shown.height))
+    else:
+        height = round(shown.width / target)
+        top = (shown.height - height) // 2
+        shown = shown.crop((0, top, shown.width, top + height))
+    size = (18, 32) if ours.height > ours.width else (32, 18)
+    a = ImageOps.autocontrast(shown.resize(size)).tobytes()
+    b = ImageOps.autocontrast(ours.resize(size)).tobytes()
+    # The same card scores about 1-4; another one of the same design 26 or more.
+    return sum(abs(x - y) for x, y in zip(a, b)) / len(a) < 10
+
+
+def youtube_shows_card(video_id: str, card: Path, short: bool | None = None) -> bool | None:
     """Whether YouTube's picture for the video is our card; None if it cannot be fetched.
 
-    YouTube's 1280x720 maxresdefault is the custom thumbnail itself: a long
-    video's card fills it, a Short's tall card sits in the middle on a blur.
-    Both are shrunk to a small grey grid and compared."""
+    A tall (9:16) card is a Short's: it is compared with sardefault.jpg, what the
+    Shorts shelf shows. A 16:9 card with mqdefault.jpg. The card is never
+    reshaped; YouTube's picture is cut to the card's shape instead."""
     import io
     import urllib.request
 
     try:
-        from PIL import Image, ImageOps
+        from PIL import Image
 
-        request = urllib.request.Request(f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg",
-                                         headers={"User-Agent": "Mozilla/5.0 story-bot-studio"})
-        with urllib.request.urlopen(request, timeout=30) as response:
-            shown = Image.open(io.BytesIO(response.read())).convert("L")
         ours = Image.open(card).convert("L")
+        if short is None:
+            short = ours.height > ours.width
     except Exception:
         return None
-    if ours.height > ours.width:
-        # The tall card, scaled to the frame's height, centred.
-        width = round(shown.height * ours.width / ours.height)
-        left = (shown.width - width) // 2
-        shown = shown.crop((left, 0, left + width, shown.height))
-    size = (18, 32) if ours.height > ours.width else (32, 18)
-    a = ImageOps.autocontrast(shown.resize(size)).tobytes()
-    b = ImageOps.autocontrast(ours.resize(size)).tobytes()
-    # The same card scores about 1; another one of the same design (another
-    # person's Short) 26 or more.
-    difference = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
-    return difference < 10
+    shown = None
+    for url in youtube_picture_urls(video_id, short):
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 story-bot-studio"})
+            with urllib.request.urlopen(request, timeout=30) as response:
+                shown = Image.open(io.BytesIO(response.read())).convert("L")
+            break
+        except Exception:
+            continue
+    if shown is None:
+        return None
+    return pictures_match(shown, ours)
 
 
 def reapply_thumbnails(hours: float = 30) -> list[str]:
@@ -874,7 +908,9 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
                     restored = github_artifacts.restore_run_files(video_path.parent)
                 except Exception as exc:
                     return f"{video_id}: could not fetch the kept video from GitHub ({exc}); will retry"
-                if not thumbnail_path.exists() or not (row["video_url"] or video_path.exists()):
+                # Only a lost video is lost: a missing thumbnail is made again
+                # below (ensure_ready -> remake_thumbnail_file).
+                if not (row["video_url"] or video_path.exists()):
                     _mark_files_lost(video_id)
                     return f"{video_id}: video files are no longer kept; marked as not uploadable"
                 print(f"[retry] {video_id}: restored {', '.join(restored)} from the kept artifacts")
@@ -912,6 +948,14 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
         if not video_path.exists():
             raise FileNotFoundError(f"Video missing: {video_path}")
 
+        # Video QA gate: a blocked, rejected or not-yet-approved video never goes up,
+        # whatever path (queue, retry, the dashboard's Upload button) got it here.
+        from .video_qa import upload_gate
+
+        allowed, why = upload_gate(video_id)
+        if not allowed:
+            return f"{video_id}: not uploaded — {why}"
+
         duplicate = find_uploaded_duplicate(
             channel.id, str(row["topic"]), str(row["content_type"] or "short"),
             video_path, exclude_video_id=video_id,
@@ -936,10 +980,16 @@ def _process_row(row: sqlite3.Row, *, bypass_safety_cap: bool = False) -> str:
                         "for this YouTube account) "
                         "— resumes after the YouTube quota day resets")
 
-            metadata = build_metadata(
-                load_lesson_for(channel, row["topic"]), channel,
-                content_type=row["content_type"] or "short",
-            )
+            # The metadata the QA gate checked (with credits, source link and
+            # real chapters) is what goes up; rebuilt only for older videos.
+            saved_metadata = video_path.parent / "metadata.json"
+            try:
+                metadata = json.loads(saved_metadata.read_text(encoding="utf-8"))
+            except Exception:
+                metadata = build_metadata(
+                    load_lesson_for(channel, row["topic"]), channel,
+                    content_type=row["content_type"] or "short",
+                )
             publish_at = next_publish_at(channel.id, reservation_key=reservation_key,
                                          content_type=row["content_type"] or "short")
             if publish_at is not None and publish_at < datetime.now(timezone.utc) + timedelta(minutes=15):

@@ -293,6 +293,18 @@ def _listed_subjects(channel: Channel | None = None) -> list[str]:
 # What to ask for when a genre's list runs out. The model only proposes names;
 # each must still be a Wikipedia article, and the script comes from that article.
 _SUGGEST_BRIEF = {
+    # A history-mystery channel asks for mysteries, never the default
+    # heroes-and-sports brief (one once got a cricketer).
+    "mysteries": (
+        "Name 15 real, well-documented historical mysteries for a history mystery channel: "
+        "famous disappearances (people, ships, aircraft, expeditions), lost treasures and lost "
+        "cities, strange ancient artefacts and undeciphered texts, unexplained historical events "
+        "and unsolved puzzles of the past. Each must be the exact title of its own English "
+        "Wikipedia article (e.g. 'Roanoke Colony', 'Voynich manuscript', 'Antikythera mechanism', "
+        "'Dyatlov Pass incident', 'Mary Celeste'). Settled history only, before 1990. No sports "
+        "or entertainment figures, no conspiracy theories, cryptids, aliens or pseudo-archaeology, "
+        "no cases whose victims were children."
+    ),
     "crime": (
         "Name 15 real, famous, well-documented criminal cases or criminals from history whose "
         "story fits a true-crime video channel: heists, robberies, frauds and swindles, outlaws, "
@@ -817,6 +829,23 @@ def write_next_lesson(channel: Channel, scenes: int, long_form: bool,
                   "taking the next one from the list")
     # Words a person typed name the subject they want; that one is not swapped.
     asked_for = bool(text) and not _looks_like_instruction_title(text)
+    if not asked_for and not theirs:
+        # An idea waiting in the topic bank (from another bot, the SEO Expert or
+        # the competitor analysis) comes before a subject the bot picks itself.
+        from . import topic_ideas
+
+        idea = topic_ideas.next_idea(channel.id, "long" if long_form else "short")
+        if idea:
+            try:
+                article = search_article(idea.get("subject") or idea["title"], long_form,
+                                         _documentary(channel, long_form))
+                key, lesson = write_lesson(channel, article, scenes, long_form)
+                topic_ideas.mark_used(channel.id, idea["id"], key)
+                print(f"[topic_ideas] {channel.id}: '{idea['title'][:60]}' -> {article.title}")
+                return key, lesson
+            except Exception as exc:
+                topic_ideas.mark_failed(channel.id, idea["id"], str(exc))
+                print(f"[topic_ideas] {channel.id}: idea '{idea['title'][:60]}' could not be used ({exc})")
     error = "No verified script could be written"
     failures, picks = 0, 0
     while failures < (1 if asked_for else 3) and picks < 10:

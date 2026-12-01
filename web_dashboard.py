@@ -15,6 +15,7 @@ import os
 import re
 import sqlite3
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -226,12 +227,13 @@ def _run_job(job_id, fn):
 
 
 def start_job(label, fn):
-    jid = f"job_{len(JOBS) + 1}"
+    jid = f"job_{len(JOBS) + 1}_{uuid.uuid4().hex[:6]}"
     JOBS[jid] = {
         "label": label, "status": "queued", "detail": "",
         "created_at": datetime.now().astimezone().strftime("%A, %d %b %Y, %I:%M %p"),
     }
     threading.Thread(target=_run_job, args=(jid, fn), daemon=True).start()
+    return jid
 
 
 def _long_job_summary(results: list[tuple[str, str]]) -> str:
@@ -2130,7 +2132,7 @@ PAGE = r"""
   .thumb-check img{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:7px;display:block}
   .thumb-check.ok .thumb-verdict{color:#7ee2a8;font-size:12px}.thumb-check.bad{border-color:#7a2a2c}
   .thumb-check.bad .thumb-verdict{color:var(--err);font-size:12px}
-  .st.thumbnail_pending{background:#3a2f12;color:var(--warn)}.st.upload_failed,.st.quality_failed,.st.duplicate_blocked{background:#331617;color:var(--err)}
+  .st.thumbnail_pending{background:#3a2f12;color:var(--warn)}.st.upload_failed,.st.quality_failed,.st.duplicate_blocked,.st.qa_review{background:#331617;color:var(--err)}
   .st.daily_upload_pending{background:#2d2754;color:#c9b7ff}.st.awaiting_approval{background:#3a2f12;color:var(--warn)}
   .muted{color:var(--muted);font-size:13px}.err{color:var(--err);font-size:11px;margin-top:6px;max-height:48px;overflow:auto}
   .hint{font-size:12px;color:var(--muted);margin-top:8px}
@@ -2221,6 +2223,24 @@ PAGE = r"""
           {% if me.subs is defined %}<span><b>{{me.subs_text}}</b> subscribers</span><span><b>{{me.videos_text}}</b> videos</span><span><b>{{me.views_text}}</b> views</span>{% else %}<span class="muted">Connect YouTube to show its picture and numbers</span>{% endif %}
         </div>
         <div style="margin-top:6px"><span class="chip" style="margin-left:0">{{ch.genre}}</span><span class="chip">{{'made-for-kids' if ch.made_for_kids else 'general'}}</span><span class="chip">{{ch.privacy}}</span><span class="chip">🎨 {{kit.styles.get(kit.style, kit.style)}}</span></div>
+        {# Who this channel is: its Gmail, the quota project, today's uploads and the other platforms. #}
+        <div class="ch-details">
+          {% for a in accounts %}
+          <div class="ch-acc">
+            <span class="ch-dot {{ 'on' if a.connected else 'off' }}"></span>
+            <b>{{a.name}}</b>{% if accounts|length > 1 %} <span class="muted">({{a.id}})</span>{% endif %}
+            <span title="YouTube channel Gmail">📧 {{a.email or 'Gmail not saved'}}</span>
+            <span title="Google Cloud project that pays the upload quota">☁️ {{a.project or 'no project'}}{% if a.project_email and a.project_email != a.email %} · {{a.project_email}}{% endif %}</span>
+            <span title="Uploads today / daily limit">⬆️ {{a.used_today}} / {{a.limit}} today</span>
+            <span>{{ 'Connected' if a.connected else 'Not connected' }}</span>
+          </div>
+          {% else %}<div class="ch-acc"><span class="ch-dot off"></span> Koi YouTube account connect nahi</div>{% endfor %}
+          <div class="ch-acc">
+            <span title="Facebook Page">📘 {{ social.facebook.verified_name if social.facebook.configured and social.facebook.verified_name else 'Facebook: not connected' }}{% if social.facebook.configured and social.facebook.auto_upload %} · auto{% endif %}</span>
+            <span title="TikTok">🎵 {{ ('TikTok: ' ~ (social.tiktok.verified_name or social.tiktok.zernio_username or social.tiktok.mode)) if social.tiktok.configured else 'TikTok: not connected' }}</span>
+            <span title="YouTube Analytics for the SEO Expert">📈 Analytics: {{ 'connected' if analytics_connected(ch) else 'not connected' }}</span>
+          </div>
+        </div>
       </div>
       {% if kit.palette %}<div class="ch-pal">{% for hex, name in kit.palette %}<i style="background:{{hex}}" title="{{hex}} {{name}}"></i>{% endfor %}</div>{% endif %}
       <span class="only">All buttons: {{ch.name}} only</span>
@@ -2270,12 +2290,13 @@ PAGE = r"""
   </div>
   {% endmacro %}
   <nav class="section-nav" aria-label="Dashboard sections">
-    <button type="button" data-section="overview" class="active">Overview</button>
-    <button type="button" data-section="connections">Connections</button>
-    <button type="button" data-section="create">Create Videos</button>
-    <button type="button" data-section="analytics">Analytics &amp; Queue</button>
-    <button type="button" data-section="library">Video Library</button>
-    <button type="button" data-section="system">System</button>
+    <button type="button" data-section="overview" class="active">🏠 Overview</button>
+    <button type="button" data-section="connections">🔗 Connections</button>
+    <button type="button" data-section="create">🎬 Create Videos</button>
+    <button type="button" data-section="analytics">📊 Analytics &amp; Queue</button>
+    <button type="button" data-section="library">🗂 Video Library</button>
+    <button type="button" data-section="system">⚙️ System</button>
+    {{ nav_page_links(ch.id)|safe }}
   </nav>
 
   <section class="dash-section active" id="section-overview">
@@ -3155,6 +3176,39 @@ Content Posting API (video.upload): the tool sends my finished videos to my TikT
   </section>
   <section class="dash-section" id="section-system">
   <div class="section-head"><h2>System &amp; Storage</h2><div class="muted">Images, API limits, backup and background jobs</div></div>
+  {% set phone = phone_view() %}
+  <div class="card" style="margin-bottom:18px">
+    <div class="row" style="justify-content:space-between;gap:12px">
+      <div><strong>📱 Phone notifications (Telegram)</strong>
+        <span class="chip">{{ '✅ connected' if phone.ready else '❌ not connected' }}</span>
+        <div class="hint">Har upload, Video QA ki roki hui ya review wali video (Approve / Reject buttons ke sath), aur autopilot ke badlaav aap ke phone par. Telegram mein /status bhejein to aaj ka haal aata hai.</div></div>
+    </div>
+    <ol class="hint" style="margin:10px 0 6px 18px;line-height:1.8">
+      <li>Telegram mein <a href="https://t.me/BotFather" target="_blank">@BotFather</a> kholein → <b>/newbot</b> → naam dein → jo token mile woh yahan paste karein.</li>
+      <li>BotFather ke diye link se apna naya bot kholein aur <b>Start</b> dabayein.</li>
+      <li><b>Connect &amp; test</b> dabayein: phone par test message aayega.</li>
+      <li><b>Send to GitHub</b> dabayein, taa ke roz ke GitHub runs bhi message bhejein aur aap ke Approve parhein.</li>
+    </ol>
+    <form method="post" action="/phone/token" class="row" style="gap:8px">
+      <input type="hidden" name="channel" value="{{ch.id}}">
+      <input type="password" name="token" autocomplete="new-password" placeholder="{{ 'Token saved - paste a new one to replace' if phone.token else 'Bot token from @BotFather' }}" style="flex:1;min-width:260px" required>
+      <button class="ghost sm" type="submit">Save token</button>
+    </form>
+    <div class="row" style="gap:8px;margin-top:8px">
+      <form method="post" action="/phone/connect"><input type="hidden" name="channel" value="{{ch.id}}"><button class="green sm" type="submit" {{ '' if phone.token else 'disabled' }}>Connect &amp; test</button></form>
+      <form method="post" action="/phone/to-github" onsubmit="return confirm('Send the Telegram settings (with the other private files) to GitHub?')"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit" {{ '' if phone.token else 'disabled' }}>Send to CI</button></form>
+    </div>
+    <div class="guide-box" style="margin-top:10px">
+      <b>Is PC ka network Telegram block karta hai?</b>
+      <div class="hint">1) Token save karke <b>Send to CI</b> dabayein. 2) Telegram mein apna bot kholein aur <b>Start</b> dabayein. 3) <b>Find my chat from CI</b>: GitHub runner aap ke phone par chat ID bhejta hai. 4) Woh number neeche paste karein aur dobara <b>Send to CI</b>.</div>
+      <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
+        <form method="post" action="/phone/find-ci"><input type="hidden" name="channel" value="{{ch.id}}"><button class="ghost sm" type="submit" {{ '' if phone.token else 'disabled' }}>Find my chat from CI</button></form>
+        <form method="post" action="/phone/chat" class="row" style="gap:6px"><input type="hidden" name="channel" value="{{ch.id}}">
+          <input type="text" name="chat_id" inputmode="numeric" pattern="-?[0-9]{4,20}" placeholder="{{ 'Chat ID saved' if phone.chat else 'Chat ID from the phone' }}" required style="width:200px">
+          <button class="ghost sm" type="submit">Save chat ID</button></form>
+      </div>
+    </div>
+  </div>
   <div class="card" style="margin-bottom:18px">
     <form method="post" action="/automation" class="row" style="justify-content:space-between;align-items:center;gap:12px">
       <input type="hidden" name="channel" value="{{ch.id}}">
@@ -3497,6 +3551,172 @@ def _daily_automation_check():
         timer.daemon = True
         timer.start()
 
+# ---------- Phone notifications (Telegram) ----------
+def _set_env(values: dict[str, str]) -> None:
+    """Write KEY=value lines into .env (replacing existing ones) and apply them now."""
+    path = settings.root / ".env"
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    done = set()
+    for i, line in enumerate(lines):
+        key = line.split("=", 1)[0].strip()
+        if key in values:
+            lines[i] = f"{key}={values[key]}"
+            done.add(key)
+    lines += [f"{k}={v}" for k, v in values.items() if k not in done]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for key, value in values.items():
+        os.environ[key] = value
+        attr = key.lower()
+        if hasattr(settings, attr):
+            object.__setattr__(settings, attr, value)
+
+
+def _phone_view() -> dict:
+    from src.notifier import is_configured
+
+    return {"token": bool(settings.telegram_bot_token), "chat": bool(settings.telegram_chat_id),
+            "ready": is_configured()}
+
+
+app.jinja_env.globals["phone_view"] = _phone_view
+
+
+@app.post("/phone/token")
+def phone_token():
+    from src.notifier import api
+
+    ch = current_channel()
+    token = (request.form.get("token") or "").strip()
+    _set_env({"TELEGRAM_BOT_TOKEN": token})
+    try:
+        me = api("getMe", {}).get("result", {})
+        flash(f"Bot found: @{me.get('username')}. Now open it in Telegram, press Start, then press Connect & test.", "ok")
+    except Exception as exc:
+        flash(f"That token did not work: {exc}", "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="system"))
+
+
+@app.post("/phone/connect")
+def phone_connect():
+    from src.notifier import api, notify
+
+    ch = current_channel()
+    try:
+        updates = api("getUpdates", {"timeout": 0}).get("result", [])
+        chats = [u.get("message", {}).get("chat", {}) for u in updates if u.get("message")]
+        chat = next((c for c in reversed(chats) if c.get("type") == "private"), None)
+        if not chat:
+            raise ValueError("no message from you yet: open YOUR bot (not BotFather), press Start, then try again")
+        _set_env({"TELEGRAM_CHAT_ID": str(chat["id"])})
+        ok = notify("✅ Story Bot is connected. Uploads, Video QA holds (with Approve / Reject) and "
+                    "autopilot changes will come here. Send /status any time.")
+        flash("Connected: a test message was sent to your phone." if ok else "Saved, but the test message failed.",
+              "ok" if ok else "error")
+    except Exception as exc:
+        flash(f"Not connected: {exc}", "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="system"))
+
+
+@app.post("/phone/find-ci")
+def phone_find_ci():
+    """Run the telegram-connect workflow: the runner reaches Telegram when this PC cannot."""
+    import shutil as _shutil
+    import subprocess as _sp
+
+    ch = current_channel()
+    gh = _shutil.which("gh")
+    if not gh:
+        flash("GitHub CLI (gh) is not installed on this PC.", "error")
+        return redirect(url_for("home", channel=ch.id, _anchor="system"))
+    result = _sp.run([gh, "workflow", "run", "telegram-connect.yml"], cwd=settings.root,
+                     capture_output=True, text=True, timeout=60)
+    if result.returncode == 0:
+        flash("Started on GitHub. In about a minute your phone gets a message with your chat ID; paste it below. "
+              "No message? open YOUR bot (not BotFather), press Start, run again.", "ok")
+    else:
+        flash(f"Could not start it: {(result.stderr or result.stdout)[-300:]}", "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="system"))
+
+
+@app.post("/phone/chat")
+def phone_chat():
+    import re as _re
+
+    ch = current_channel()
+    chat = (request.form.get("chat_id") or "").strip()
+    if not _re.fullmatch(r"-?\d{4,20}", chat):
+        flash("A chat ID is a number (the one in the test message).", "error")
+    else:
+        _set_env({"TELEGRAM_CHAT_ID": chat})
+        flash("Chat ID saved. Press Send to CI so the daily runs message you and read your Approve presses.", "ok")
+    return redirect(url_for("home", channel=ch.id, _anchor="system"))
+
+
+@app.post("/phone/to-github")
+def phone_to_github():
+    import subprocess as _sp
+    import sys as _sys
+
+    ch = current_channel()
+    result = _sp.run([_sys.executable, "scripts/setup_github_actions.py"], cwd=settings.root,
+                     capture_output=True, text=True, timeout=300)
+    flash("GitHub runs will now send notifications and read your Approve / Reject presses." if result.returncode == 0
+          else f"Could not update GitHub: {(result.stderr or result.stdout)[-300:]}",
+          "ok" if result.returncode == 0 else "error")
+    return redirect(url_for("home", channel=ch.id, _anchor="system"))
+
+
+# ---------- Left sidebar menu (dashboard_nav.py) ----------
+from src import dashboard_nav
+
+PAGE = PAGE.replace("</style>", dashboard_nav.CSS + """  .ch-details{margin-top:10px;display:flex;flex-direction:column;gap:5px;font-size:12.5px}
+  .ch-acc{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;background:rgba(10,12,22,.55);
+    border:1px solid var(--line);border-radius:10px;padding:6px 10px;width:fit-content;max-width:100%}
+  .ch-dot{width:8px;height:8px;border-radius:50%;display:inline-block}.ch-dot.on{background:var(--ok)}.ch-dot.off{background:var(--err,#e55)}
+""" + "</style>", 1)
+app.jinja_env.globals["analytics_connected"] = youtube_analytics.is_connected
+app.jinja_env.globals["nav_page_links"] = dashboard_nav.page_links
+app.jinja_env.globals["nav_sidebar"] = dashboard_nav.sidebar
+
+
+# ---------- Bot API (/api/v1) and the "Bot API" tab ----------
+from src import dashboard_bot_api
+
+dashboard_bot_api.register(app, load_channels=load_channels, page_style=_page_style,
+                           start_job=start_job, jobs=JOBS)
+
+
+# ---------- SEO Expert tab ----------
+from src import dashboard_seo
+
+from src import autopilot as _autopilot, dashboard_studio
+
+dashboard_seo.register(app, current_channel=current_channel, load_channels=load_channels,
+                       page_style=_page_style, start_job=start_job, autopilot_log=_autopilot.recent_log)
+dashboard_studio.register(app, current_channel=current_channel, load_channels=load_channels,
+                          page_style=_page_style, start_job=start_job, jobs=JOBS)
+
+
+# ---------- Competitors tab ----------
+from src import dashboard_competitors
+
+dashboard_competitors.register(app, current_channel=current_channel, load_channels=load_channels,
+                               page_style=_page_style, start_job=start_job)
+
+
+# ---------- Guardian tab ----------
+from src import dashboard_guardian
+
+dashboard_guardian.register(app, current_channel=current_channel, page_style=_page_style, start_job=start_job)
+
+
+# ---------- Video QA gate page ----------
+from src import dashboard_qa
+
+dashboard_qa.register(app, current_channel=current_channel, load_channels=load_channels,
+                      page_style=_page_style, start_job=start_job)
+
+
 def _port_is_free(port: int) -> bool:
     import socket
 
@@ -3531,4 +3751,6 @@ if __name__ == "__main__":
     if not dashboard_automation_on():
         print("This PC's automation is OFF: the daily GitHub run makes and uploads the videos; "
               "the dashboard only does what you click. Switch it in System.")
-    app.run(host="127.0.0.1", port=PORT, debug=False)
+    # DASHBOARD_HOST=0.0.0.0 lets other machines' bots reach /api/v1; every
+    # other page still answers only this computer (dashboard_bot_api.py).
+    app.run(host=os.getenv("DASHBOARD_HOST", "127.0.0.1"), port=PORT, debug=False, threaded=True)

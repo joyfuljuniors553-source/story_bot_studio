@@ -802,6 +802,12 @@ def publish_video(video_id: int, platform: str, channel_id: str | None = None,
     row = video_for_social_upload(video_id, channel_id)
     if not row:
         raise RuntimeError("Video record not found.")
+    # Video QA gate: a blocked or held video is never cross-posted either.
+    from .video_qa import upload_gate
+
+    allowed, why = upload_gate(video_id)
+    if not allowed:
+        raise RuntimeError(f"Not posted: {why}")
     if video_override or title_override:
         # The Facebook copy in another language (dual_language.py).
         row = {**dict(row), "video_path": str(video_override or row["video_path"]),

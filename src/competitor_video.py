@@ -85,7 +85,7 @@ def _vision_json(prompt: str, image: bytes | None) -> dict:
 
     if image:
         keys = [k for k in (settings.gemini_api_key, settings.gemini_api_key_2) if k]
-        for model in ("gemini-2.5-flash", settings.gemini_model):
+        for model in dict.fromkeys(["gemini-3-flash-preview", settings.gemini_model]):
             for key in keys:
                 body = json.dumps({
                     "contents": [{"parts": [{"text": prompt}, {"inline_data": {

@@ -216,7 +216,10 @@ def strong_json(prompt: str) -> dict:
     from .genre_topics import _gemini, _openai_json, _script_json
 
     errors: list[str] = []
-    models = [m.strip() for m in os.getenv("SEO_MODEL", "gemini-2.5-pro,gemini-2.5-flash").split(",") if m.strip()]
+    # gemini-2.5-pro and -flash are closed to new users (404 since Dec 2026):
+    # every SEO call fell through to the small models.
+    models = [m.strip() for m in os.getenv("SEO_MODEL", "gemini-3-flash-preview,gemini-flash-latest").split(",")
+              if m.strip()]
     for key in [k for k in (settings.gemini_api_key, settings.gemini_api_key_2) if k]:
         for model in models:
             try:

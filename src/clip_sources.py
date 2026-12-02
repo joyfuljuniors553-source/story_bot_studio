@@ -188,7 +188,8 @@ def _gemini_pairs() -> list[tuple[str, str]]:
     """Every (key, model) to ask, in order: both keys, then the fallback models."""
     keys = [k for k in (settings.gemini_api_key, getattr(settings, "gemini_api_key_2", "")) if k]
     models = [settings.gemini_model, *[m.strip() for m in
-                                      str(getattr(settings, "gemini_fallback_model", "") or "").split(",")
+                                      (str(getattr(settings, "gemini_fallback_model", "") or "") + ","
+                                       + str(getattr(settings, "gemini_extra_models", "") or "")).split(",")
                                       if m.strip()]]
     pairs = [(key, model) for model in dict.fromkeys(models) for key in keys]
     return [pair for pair in pairs if pair not in _dead_pairs]

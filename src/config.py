@@ -185,6 +185,11 @@ class Settings:
     # different model on the same key keeps scripts flowing. Blank = skip.
     # Comma-separated; tried in order. gemini-2.0-flash was retired (404).
     gemini_fallback_model: str = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash,gemini-flash-lite-latest")
+    # Tried after the models above. On 2 Dec every listed flash model answered
+    # 503 (high demand) and gemini-2.5-* is closed to new users (404), while
+    # this preview model still answered; a busy day then reached Groq only
+    # after a minute and a half of refusals.
+    gemini_extra_models: str = os.getenv("GEMINI_EXTRA_MODELS", "gemini-3-flash-preview")
     # Free script fallbacks used before falling back to paid OpenAI.
     # Groq free tier is generous + fast (needs a free key). Pollinations text is
     # free and needs NO key, matching the free image path.

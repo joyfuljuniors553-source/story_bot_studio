@@ -200,7 +200,7 @@ def _script_json(prompt: str) -> dict:
     """
     errors: list[str] = []
     models = list(dict.fromkeys([settings.gemini_model] + [
-        m.strip() for m in f"{settings.gemini_fallback_model},{settings.gemini_extra_models}".split(",")
+        m.strip() for m in f"{settings.gemini_fallback_model},{getattr(settings, 'gemini_extra_models', '')}".split(",")
         if m.strip()
     ]))
     keys = [k for k in (settings.gemini_api_key, settings.gemini_api_key_2) if k]

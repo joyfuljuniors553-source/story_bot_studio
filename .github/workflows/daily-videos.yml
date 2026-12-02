@@ -32,7 +32,7 @@ on:
 
 permissions:
   contents: write
-  actions: read       # fetch a kept video back for a later upload
+  actions: write      # fetch a kept video back; start the next run when videos are still missing
 
 env:
   # Nobody can click a Google sign-in here, so fail loudly instead of hanging
@@ -51,7 +51,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 355
     # Never let two runs build at once: they would pick the same topics and
     # fight over the same state branch. Kept on this job only, so a status
     # page publish that hangs cannot hold back the next day's videos.
@@ -63,6 +63,9 @@ jobs:
       PYTHONUNBUFFERED: "1"
 
     steps:
+      - name: Note the run's start
+        run: echo "RUN_STARTED=$(date -u '+%Y-%m-%dT%H:%M:%S')" >> "$GITHUB_ENV"
+
       - name: Check out the code
         uses: actions/checkout@v4
 
@@ -152,7 +155,7 @@ jobs:
         # On 4 Nov a 12-minute documentary took 5.5 hours (clip searches and AI
         # timeouts), hit the job's limit before the Shorts ever started, and the
         # runs queued behind it were cancelled. Two hours, then the Shorts go on.
-        timeout-minutes: 120
+        timeout-minutes: 100
         run: python -m src.cli daily-long-all --upload "$UPLOAD" --slot "$SLOT"
 
       - name: Build and upload today's Shorts
@@ -161,7 +164,9 @@ jobs:
         # the run was cancelled with nothing after it done. 150 minutes, then
         # the rest of the run (and the saved state) carries on.
         continue-on-error: true
-        timeout-minutes: 150
+        # Each channel now runs in its own process with its own limit
+        # (cli._isolated_channel_batch), so one stuck channel costs only itself.
+        timeout-minutes: 180
         run: python -m src.cli daily-all --upload "$UPLOAD" --count "$SHORTS_PER_CHANNEL" --slot "$SLOT"
 
       # One picture post a day for each Page that has it switched on.
@@ -175,7 +180,7 @@ jobs:
       # every run queued behind it was cancelled.
       - name: Upload anything still waiting
         if: always()
-        timeout-minutes: 45
+        timeout-minutes: 30
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -284,6 +289,21 @@ jobs:
             git commit -q -m "state $(date -u '+%Y-%m-%d %H:%M UTC')"
             git push -f origin state-push:bot-state
             echo "State saved to the bot-state branch."
+          fi
+
+      # GitHub drops most scheduled runs; while channels still lack today's
+      # videos and this run made some, the next run is started from here.
+      - name: Start the next run if videos are still missing
+        if: ${{ always() && env.UPLOAD != 'false' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          answer=$(python -m src.cli more-needed --since "$RUN_STARTED" | tail -1)
+          echo "more needed: $answer"
+          if [ "$answer" = "yes" ]; then
+            gh workflow run daily-videos.yml -R "$GITHUB_REPOSITORY" --ref main -f slot=all
+            echo "Next run started."
           fi
 
       - name: Keep the finished videos for a week

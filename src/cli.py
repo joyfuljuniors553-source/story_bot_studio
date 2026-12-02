@@ -18,6 +18,40 @@ def _bool(value: str) -> bool:
     return value.lower() in {"1", "true", "yes", "y"}
 
 
+def _more_needed(since: str) -> bool:
+    """True when a channel still lacks today's videos and this run made progress.
+
+    GitHub drops most scheduled runs (30 Nov - 2 Dec: 1-2 runs a day instead of
+    10), so a run that ends with channels still short of today's Shorts starts
+    the next one itself. Only after a run that saved at least one new video:
+    a day that cannot make progress (no topics, every channel stuck) stops the
+    chain instead of looping.
+    """
+    import sqlite3
+
+    from .config import settings
+    from .daily_runner import (_can_publish, long_day_today, long_videos_generated_today_count,
+                               short_videos_generated_today_count)
+
+    made = 0
+    if since and settings.db_path.exists():
+        conn = sqlite3.connect(settings.db_path)
+        try:
+            made = int(conn.execute("SELECT COUNT(*) FROM videos WHERE created_at >= ?", (since,)).fetchone()[0])
+        finally:
+            conn.close()
+    short = []
+    for channel in load_channels():
+        if not _can_publish(channel):
+            continue
+        if short_videos_generated_today_count(channel.id) < channel.topics_per_day:
+            short.append(channel.id)
+        elif long_day_today(channel) and long_videos_generated_today_count(channel.id) < 1:
+            short.append(f"{channel.id} (long)")
+    print(f"[more-needed] made in this run: {made}; still missing today: {', '.join(short) or 'nothing'}")
+    return bool(short) and made > 0
+
+
 def _isolated_channel_batch(channel_id: str, count: int, upload: str) -> bool:
     """Run one channel's Shorts in its own process with a time limit.
 
@@ -90,6 +124,9 @@ def main() -> None:
                            help="Videos per channel; blank = each channel's own topics_per_day.")
     daily_all.add_argument("--slot", default="all",
                            help="Build slot: all, auto (every slot that has started today), or 0-9.")
+
+    more = sub.add_parser("more-needed", help="Print 'yes' when another run should follow this one.")
+    more.add_argument("--since", default="", help="This run's start (UTC ISO time).")
 
     daily_long = sub.add_parser("daily-long-all", help="Create one ~5-minute video for every connected channel.")
     daily_long.add_argument("--upload", default="true", help="true or false")
@@ -324,6 +361,9 @@ def main() -> None:
             if not _isolated_channel_batch(channel.id, missing, str(args.upload)):
                 for topic, status in run_daily_batch(count=missing, upload=_bool(args.upload), channel=channel):
                     print(f"[{channel.id}] {topic}: {status}")
+        return
+    elif args.command == "more-needed":
+        print("yes" if _more_needed(args.since) else "no")
         return
     elif args.command == "page-posts":
         from .page_posts import run_daily_posts

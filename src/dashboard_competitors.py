@@ -40,7 +40,7 @@ def register(app, *, current_channel, load_channels, page_style, start_job) -> N
         from .competitors import overview
 
         ch = current_channel()
-        videos = overview(ch.id, limit=30)["videos"]
+        videos = overview(ch.id, limit=120)["videos"]
         analyses = {vid: competitor_video.cached(ch.id, vid) for vid in competitor_video.analysed_ids(ch.id)}
         return render_template_string(PAGE, style=page_style(), ch=ch, channels=load_channels(), videos=videos,
                                       analyses=analyses)

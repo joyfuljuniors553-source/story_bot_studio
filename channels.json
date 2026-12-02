@@ -38,7 +38,10 @@
       "competitors": [
         "https://www.youtube.com/@FactsVerse",
         "https://www.youtube.com/@HollywoodGraveyard",
-        "https://www.youtube.com/@biography"
+        "https://www.youtube.com/@biography",
+        "https://www.youtube.com/@NickiSwift",
+        "https://www.youtube.com/@FameFocus",
+        "https://www.youtube.com/@TheThings"
       ],
       "long_days": [
         "Mon"
@@ -102,7 +105,14 @@
         "https://www.youtube.com/@astrumspace",
         "https://www.youtube.com/@InsaneCuriosity",
         "https://www.youtube.com/@HistoryoftheUniverse",
-        "https://www.youtube.com/@AstrumExtra"
+        "https://www.youtube.com/@AstrumExtra",
+        "https://www.youtube.com/@pbsspacetime",
+        "https://www.youtube.com/@StarTalk",
+        "https://www.youtube.com/@scottmanley",
+        "https://www.youtube.com/@frasercain",
+        "https://www.youtube.com/@NASA",
+        "https://www.youtube.com/@DrBecky",
+        "https://www.youtube.com/@kurzgesagt"
       ],
       "clip_subject": "space and astronomy: stars, planets, galaxies, telescopes, observatories or spacecraft",
       "clip_off_topic": [
@@ -204,7 +214,13 @@
       "competitors": [
         "https://www.youtube.com/@eons",
         "https://www.youtube.com/@ExtinctZoo",
-        "https://www.youtube.com/@BenGThomas"
+        "https://www.youtube.com/@BenGThomas",
+        "https://www.youtube.com/@StefanMilo",
+        "https://www.youtube.com/@TREYtheExplainer",
+        "https://www.youtube.com/@ClintsReptiles",
+        "https://www.youtube.com/@AncientArchitects",
+        "https://www.youtube.com/@WorldOfAntiquity",
+        "https://www.youtube.com/@CuriousArchive"
       ]
     },
     {
@@ -265,7 +281,14 @@
         "https://www.youtube.com/@TwoCentsPBS",
         "https://www.youtube.com/@ThePlainBagel",
         "https://www.youtube.com/@thefinancialdiet",
-        "https://www.youtube.com/@humphrey"
+        "https://www.youtube.com/@humphrey",
+        "https://www.youtube.com/@GrahamStephan",
+        "https://www.youtube.com/@AndreiJikh",
+        "https://www.youtube.com/@MarkTilbury",
+        "https://www.youtube.com/@CharlieChang",
+        "https://www.youtube.com/@EconomicsExplained",
+        "https://www.youtube.com/@MoneyMacro",
+        "https://www.youtube.com/@WealthHacker"
       ]
     },
     {
@@ -328,7 +351,11 @@
         "https://www.youtube.com/@officialbeyondtheblue",
         "https://www.youtube.com/@EVNautilus",
         "https://www.youtube.com/@SchmidtOcean",
-        "https://www.youtube.com/@MBARIvideo"
+        "https://www.youtube.com/@MBARIvideo",
+        "https://www.youtube.com/@OceanX",
+        "https://www.youtube.com/@oceanexplorergov",
+        "https://www.youtube.com/@BizarreBeasts",
+        "https://www.youtube.com/@RealScience"
       ],
       "music_mood": "ambient"
     }

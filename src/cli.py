@@ -18,6 +18,36 @@ def _bool(value: str) -> bool:
     return value.lower() in {"1", "true", "yes", "y"}
 
 
+def _isolated_channel_batch(channel_id: str, count: int, upload: str) -> bool:
+    """Run one channel's Shorts in its own process with a time limit.
+
+    A channel that hangs is stopped and the next channel still gets its turn:
+    DimeHorizon stalled after every upload for a week, the whole Shorts step
+    timed out on it, and Abyssoryn (after it in the list) made nothing. What
+    the stopped process already saved (the database commits each video) stays.
+    Returns False when isolation is off (CHANNEL_TIMEOUT_MINUTES=0, the default
+    off GitHub), and the caller runs the batch in this process as before.
+    """
+    import os
+    import subprocess
+    import sys
+
+    default = "16" if os.getenv("GITHUB_ACTIONS") else "0"
+    per_video = float(os.getenv("CHANNEL_TIMEOUT_MINUTES", default) or 0)
+    if per_video <= 0:
+        return False
+    limit = int((per_video * count + 10) * 60)
+    env = {**os.environ, "STACK_DUMP_SECONDS": str(max(60, limit - 90))}
+    command = [sys.executable, "-m", "src.cli", "daily", "--channel", channel_id,
+               "--count", str(count), "--upload", upload]
+    try:
+        subprocess.run(command, env=env, timeout=limit, check=False)
+    except subprocess.TimeoutExpired:
+        print(f"[{channel_id}] STOPPED after {limit // 60} minutes without finishing; "
+              "the stack dump above shows where it waited. Going on with the next channel.", flush=True)
+    return True
+
+
 def main() -> None:
     import os
     import socket
@@ -27,6 +57,15 @@ def main() -> None:
     # Every network read or write without its own timeout now gives up after
     # this long (each chunk, not the whole upload) and the usual retry follows.
     socket.setdefaulttimeout(float(os.getenv("NETWORK_TIMEOUT_SECONDS", "300")))
+    # A step that goes silent prints where every thread is waiting, so a hang
+    # names its own line in the run log (DimeHorizon's Shorts stalled after
+    # each upload for a week and the log only showed the timeout).
+    dump_after = int(os.getenv("STACK_DUMP_SECONDS", "2400" if os.getenv("GITHUB_ACTIONS") else "0") or 0)
+    if dump_after > 0:
+        import faulthandler
+        import sys
+
+        faulthandler.dump_traceback_later(dump_after, repeat=True, file=sys.stderr)
     parser = argparse.ArgumentParser(description="Story YouTube Bot (multi-channel)")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -281,9 +320,10 @@ def main() -> None:
             if missing <= 0:
                 print(f"[{channel.id}] SKIPPED today's {n} Short(s) already exist")
                 continue
-            print(f"=== Channel: {channel.name} ({missing} of {n} Shorts) ===")
-            for topic, status in run_daily_batch(count=missing, upload=_bool(args.upload), channel=channel):
-                print(f"[{channel.id}] {topic}: {status}")
+            print(f"=== Channel: {channel.name} ({missing} of {n} Shorts) ===", flush=True)
+            if not _isolated_channel_batch(channel.id, missing, str(args.upload)):
+                for topic, status in run_daily_batch(count=missing, upload=_bool(args.upload), channel=channel):
+                    print(f"[{channel.id}] {topic}: {status}")
         return
     elif args.command == "page-posts":
         from .page_posts import run_daily_posts

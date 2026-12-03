@@ -325,6 +325,8 @@ jobs:
       - name: Check every new video has its thumbnail
         if: ${{ always() && env.UPLOAD != 'false' }}
         continue-on-error: true
+        # A stuck fix (artifact download, card render) must not hold the whole run.
+        timeout-minutes: 20
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python -m src.cli audit-thumbnails --days 7
@@ -336,6 +338,8 @@ jobs:
       - name: Check each video shows its own thumbnail
         if: ${{ always() && env.UPLOAD != 'false' }}
         continue-on-error: true
+        # A stuck fix (artifact download, card render) must not hold the whole run.
+        timeout-minutes: 20
         run: python -m src.cli verify-thumbnails --days 7
 
       # SEO Expert and Thumbnail Studio on autopilot: once a day per channel,

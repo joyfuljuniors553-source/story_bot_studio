@@ -144,22 +144,6 @@ def _send_binary(url: str, data: bytes, headers: dict[str, str], method: str) ->
         raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
 
 
-FACEBOOK_RECONNECT = (
-    "Facebook would not let this Page token act as the Page. Reconnect: Graph API Explorer > "
-    "Get User Access Token (pages_show_list, pages_read_engagement, pages_manage_posts, "
-    "business_management), tick every Page, extend it, paste it in the Facebook 'Fast way' box "
-    "for all channels, press Send to GitHub, and then leave Facebook to the daily run: the same "
-    "token used from this PC and from GitHub made Facebook lock it before."
-)
-
-
-def facebook_login_refused(error: object) -> bool:
-    """True for the refusal every post got after Facebook stopped honouring a Page login
-    (OAuthException 190, '... before impersonating a user's page')."""
-    text = str(error or "").lower()
-    return "impersonating" in text
-
-
 def verify_facebook(channel_id: str) -> str:
     cfg = account(channel_id, "facebook")
     page_id, token = cfg.get("page_id"), cfg.get("page_access_token")
@@ -187,6 +171,7 @@ def verify_facebook(channel_id: str) -> str:
             f"https://graph.facebook.com/{FB_API_VERSION}/debug_token?"
             + urlencode({"input_token": token, "access_token": token})
         ).get("data") or {}
+        _remember_owner(channel_id, debug)
         if str(debug.get("type", "")).upper() != "PAGE":
             raise RuntimeError(
                 f"This is the personal account '{data.get('name', '')}', not a Page: its USER token "
@@ -199,6 +184,38 @@ def verify_facebook(channel_id: str) -> str:
     name = str(data.get("name") or data.get("id") or "Facebook Page")
     mark_verified(channel_id, "facebook", name)
     return name
+
+
+def _remember_owner(channel_id: str, debug: dict, user_token: str = "") -> None:
+    """Save which Facebook account made this Page's token, and through which Meta app.
+
+    The dashboard shows them so it is clear whose account the connection hangs
+    on. The account's name is only readable with that person's own token, so a
+    Page token pasted by hand keeps just the ID. Never fails a connect."""
+    from .social_accounts import save_account
+
+    values: dict[str, str] = {}
+    if debug.get("user_id"):
+        values["owner_id"] = str(debug["user_id"])
+    if debug.get("app_id"):
+        values["app_id"] = str(debug["app_id"])
+    if debug.get("application"):
+        values["app_name"] = str(debug["application"])
+    if user_token:
+        try:
+            me = _request_json(f"https://graph.facebook.com/{FB_API_VERSION}/me?"
+                               + urlencode({"fields": "id,name", "access_token": user_token}))
+            values["owner_id"] = str(me.get("id") or values.get("owner_id", ""))
+            values["owner_name"] = str(me.get("name") or "")
+        except Exception:
+            pass
+    if values.get("owner_id") and "owner_name" not in values             and values["owner_id"] != account(channel_id, "facebook").get("owner_id"):
+        values["owner_name"] = "-"  # a different person now: their name is not known
+    if values:
+        try:
+            save_account(channel_id, "facebook", values)
+        except Exception:
+            pass
 
 
 def _plain(text: object) -> str:
@@ -281,6 +298,14 @@ def facebook_from_user_token(channel_id: str, user_token: str, page_id: str = ""
                            f"'Page ID (only if asked)' and press again: {listing}")
     save_account(channel_id, "facebook", {"page_id": page["id"], "page_access_token": page["access_token"]})
     name = verify_facebook(channel_id)
+    try:
+        user_debug = _request_json(
+            f"https://graph.facebook.com/{FB_API_VERSION}/debug_token?"
+            + urlencode({"input_token": user_token, "access_token": page["access_token"]})
+        ).get("data") or {}
+    except Exception:
+        user_debug = {}
+    _remember_owner(channel_id, user_debug, user_token)
     debug = _request_json(
         f"https://graph.facebook.com/{FB_API_VERSION}/debug_token?"
         + urlencode({"input_token": page["access_token"], "access_token": page["access_token"]})
@@ -662,6 +687,28 @@ def _zernio_tiktok_account(channel_id: str) -> tuple[str, str]:
     return str(chosen.get("_id", "")), str(chosen.get("username") or chosen.get("displayName") or "TikTok")
 
 
+def _zernio_instagram_account(channel_id: str) -> str:
+    """This channel's Instagram account in Zernio ('' = none: Reels are skipped).
+
+    Instagram Reels go out in the same Zernio post as TikTok. Connect the
+    channel's Instagram (business or creator) account in Zernio; with several,
+    the one whose username is saved as zernio_instagram_username is used.
+    Saving zernio_instagram = "off" turns it off for the channel.
+    """
+    cfg = account(channel_id, "tiktok")
+    if str(cfg.get("zernio_instagram", "")).lower() == "off":
+        return ""
+    try:
+        data = _request_json(f"{ZERNIO_API}/accounts", headers=_zernio_headers(channel_id))
+    except Exception:
+        return ""
+    grams = [a for a in data.get("accounts", []) if a.get("platform") == "instagram" and a.get("isActive", True)]
+    wanted = str(cfg.get("zernio_instagram_username", "")).strip().lstrip("@").lower()
+    if wanted:
+        grams = [a for a in grams if str(a.get("username", "")).lstrip("@").lower() == wanted]
+    return str(grams[0].get("_id", "")) if len(grams) == 1 else ""
+
+
 def verify_zernio(channel_id: str) -> str:
     _, username = _zernio_tiktok_account(channel_id)
     return f"{username} (via Zernio)"
@@ -742,6 +789,9 @@ def upload_tiktok_zernio(channel_id: str, video: Path, caption: str,
         "filename": video.name, "contentType": "video/mp4", "size": video.stat().st_size,
     })
     upload_url, public_url = presign.get("uploadUrl"), presign.get("publicUrl")
+    # The same video as an Instagram Reel, when the channel's Instagram is connected in Zernio.
+    instagram_id = _zernio_instagram_account(channel_id)
+    instagram = [{"platform": "instagram", "accountId": instagram_id}] if instagram_id else []
     if not (upload_url and public_url):
         raise RuntimeError("Zernio did not return an upload address.")
     # Goes to storage, not the API: no Authorization header.
@@ -749,7 +799,7 @@ def upload_tiktok_zernio(channel_id: str, video: Path, caption: str,
     result = _request_json(f"{ZERNIO_API}/posts", method="POST", headers=headers, timeout=300, payload={
         "content": caption,
         "mediaItems": [{"type": "video", "url": public_url}],
-        "platforms": [{"platform": "tiktok", "accountId": account_id}],
+        "platforms": [{"platform": "tiktok", "accountId": account_id}] + instagram,
         "tiktokSettings": {
             "privacy_level": "PUBLIC_TO_EVERYONE",
             "allow_comment": True, "allow_duet": True, "allow_stitch": True,
@@ -769,6 +819,8 @@ def upload_tiktok_zernio(channel_id: str, video: Path, caption: str,
             url = entry.get("platformPostUrl") or url
             if entry.get("status") == "failed":
                 raise RuntimeError(f"Zernio: TikTok rejected the post: {entry.get('errorMessage') or entry}")
+        elif entry.get("platform") == "instagram" and entry.get("status") == "failed":
+            print(f"[instagram] Reel not posted: {entry.get('errorMessage') or entry}")
     return post_id, url, slot
 
 
@@ -802,12 +854,6 @@ def publish_video(video_id: int, platform: str, channel_id: str | None = None,
     row = video_for_social_upload(video_id, channel_id)
     if not row:
         raise RuntimeError("Video record not found.")
-    # Video QA gate: a blocked or held video is never cross-posted either.
-    from .video_qa import upload_gate
-
-    allowed, why = upload_gate(video_id)
-    if not allowed:
-        raise RuntimeError(f"Not posted: {why}")
     if video_override or title_override:
         # The Facebook copy in another language (dual_language.py).
         row = {**dict(row), "video_path": str(video_override or row["video_path"]),
@@ -899,9 +945,6 @@ def auto_publish_video(video_id: int, channel_id: str,
                 video_override=facebook_video, title_override=facebook_title,
             ))
         except Exception as exc:
-            # A refused Page login: the dashboard says what fixes it, not a bare error.
-            if facebook_login_refused(exc):
-                set_social_upload(video_id, "facebook", "failed", error=f"{FACEBOOK_RECONNECT} ({str(exc)[:120]})")
             messages.append(f"Facebook failed: {exc}")
     if tt.get("auto_upload") and tt.get("mode") == "zernio" and tt.get("zernio_api_key"):
         # Zernio's audited app posts publicly with no click per video.

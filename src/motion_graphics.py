@@ -33,25 +33,13 @@ STYLES = {
     "mystery": {"font": "Cinzel-Black.ttf", "color": "#F1E4C3", "accent": "#D9A441"},
     "doodle": {"font": "ArchivoBlack-Regular.ttf", "color": "#FFFFFF", "accent": "#FFC928"},
 }
-# This bot's channel looks (thumbnail_style) -> (overlay mode, look in the
-# channel's own colours). "future" overlays count up to a future year
-# (YearCounter); "mystery" ones walk a timeline back to a past year (Timeline).
-CHANNEL_LOOKS = {
-    "space": ("future", {"font": "Montserrat-ExtraBold.ttf", "color": "#FFFFFF", "accent": "#E8B84A"}),
-    "money": ("future", {"font": "Montserrat-ExtraBold.ttf", "color": "#FFFFFF", "accent": "#2FBF71"}),
-    "earth": ("mystery", {"font": "Cinzel-Black.ttf", "color": "#F4EAD5", "accent": "#E0A23B"}),
-    "ocean": ("mystery", {"font": "Cinzel-Black.ttf", "color": "#E6F4FF", "accent": "#3FC1E8"}),
-    "": ("mystery", {"font": "Cinzel-Black.ttf", "color": "#F1F3F3", "accent": "#F9E075"}),   # true stories
-}
 
 
 def _style(channel) -> tuple[str, dict]:
     if getattr(channel, "visuals", "") == "cartoon":
         return "doodle", STYLES["doodle"]
-    name = str(getattr(channel, "thumbnail_style", "") or "")
-    if name in STYLES:
-        return name, STYLES[name]
-    return CHANNEL_LOOKS.get(name, CHANNEL_LOOKS[""])
+    name = str(getattr(channel, "thumbnail_style", "") or "future")
+    return name, STYLES.get(name, STYLES["future"])
 
 
 def available() -> bool:

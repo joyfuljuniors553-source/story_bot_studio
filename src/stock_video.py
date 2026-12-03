@@ -50,8 +50,8 @@ def stock_video_wanted(channel=None) -> bool:
         return True
     # A cartoon channel draws its own doodle scenes and animates them in layers
     # (animate.py). With STOCK_VIDEO_CHANNELS=all it got real stock footage
-    # instead, and the 2.5D animation never ran. Only naming the channel
-    # explicitly brings footage back.
+    # instead (a woman on a phone in a Pondermals crab Short), and the 2.5D
+    # animation never ran. Only naming the channel explicitly brings footage back.
     if getattr(channel, "visuals", "") == "cartoon":
         return False
     kids = channel_id == "kids" or bool(getattr(channel, "made_for_kids", False))
@@ -72,7 +72,19 @@ def _scene_key(scene: Scene) -> str:
     return " ".join(str(scene.line or scene.label or "").split())[:160]
 
 
-def plan_clip_shots(scenes: list[Scene], run_dir: Path) -> None:
+FUN_FILE = "fun_scenes.json"
+
+
+def is_fun_scene(scene: Scene, run_dir: Path) -> bool:
+    """A line no camera can film (a joke, a talking animal), drawn in the
+    channel's fun_style instead of shown with footage."""
+    try:
+        return _scene_key(scene) in set(json.loads((run_dir / FUN_FILE).read_text(encoding="utf-8")))
+    except Exception:
+        return False
+
+
+def plan_clip_shots(scenes: list[Scene], run_dir: Path, channel=None) -> None:
     """Ask the script model for stock-footage searches for every scene, once."""
     path = run_dir / SHOTS_FILE
     if path.exists() or not scenes:
@@ -80,6 +92,14 @@ def plan_clip_shots(scenes: list[Scene], run_dir: Path) -> None:
     from .genre_topics import _script_json
 
     numbered = "\n".join(f"{i}. {_scene_key(scene)}" for i, scene in enumerate(scenes, start=1))
+    fun = bool(str(getattr(channel, "fun_style", "") or "").strip())
+    fun_rule = (
+        "Also mark a line \"fun\": true ONLY when no real camera could film it: a joke, an imagined "
+        "or impossible moment (an animal talking, thinking in words, wearing clothes, doing human "
+        "jobs), 'imagine if...'. Real animal behaviour is never fun: it gets footage. At most a "
+        "third of the lines are fun. A fun line still gets its shots. "
+        'Each scene then looks like {"n": 1, "fun": false, "shots": [...]}\n\n'
+    ) if fun else ""
     prompt = (
         "You pick stock video footage (Pexels) for a narrated video. For EACH numbered line, give 3 "
         "search phrases of 2-3 words naming concrete things a camera can film today that show what "
@@ -91,7 +111,7 @@ def plan_clip_shots(scenes: list[Scene], run_dir: Path) -> None:
         "question marks, icons, emoji, animations or text. For each phrase also "
         "give 'must': the one main noun, singular, that the clip's title has to contain.\n"
         'Return JSON only: {"scenes": [{"n": 1, "shots": [{"q": "cargo ship sea", "must": "ship"}]}]}\n\n'
-        f"Lines:\n{numbered}"
+        f"{fun_rule}Lines:\n{numbered}"
     )
     try:
         raw = _script_json(prompt)
@@ -99,11 +119,14 @@ def plan_clip_shots(scenes: list[Scene], run_dir: Path) -> None:
         print(f"[clips] search planning skipped: {exc}")
         return
     plan: dict[str, list[dict]] = {}
+    drawn: list[str] = []
     for row in raw.get("scenes") or []:
         try:
             scene = scenes[int(row.get("n")) - 1]
         except (TypeError, ValueError, IndexError):
             continue
+        if fun and row.get("fun") is True:
+            drawn.append(_scene_key(scene))
         shots = [
             {"q": str(shot.get("q") or "").strip().lower(), "must": str(shot.get("must") or "").strip().lower()}
             for shot in row.get("shots") or [] if isinstance(shot, dict)
@@ -112,6 +135,12 @@ def plan_clip_shots(scenes: list[Scene], run_dir: Path) -> None:
         if shots:
             plan[_scene_key(scene)] = shots[:3]
     run_dir.mkdir(parents=True, exist_ok=True)
+    if fun:
+        # Never more than a third drawn: it stays a real-footage channel.
+        drawn = drawn[:max(1, len(scenes) // 3)]
+        (run_dir / FUN_FILE).write_text(json.dumps(drawn, ensure_ascii=False, indent=2), encoding="utf-8")
+        if drawn:
+            print(f"[clips] {len(drawn)} of {len(scenes)} scene(s) drawn in the fun style")
     path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -196,7 +225,7 @@ def _commons_search(query: str) -> list[dict]:
         "prop": "videoinfo", "viprop": "url|size|mediatype|derivatives|extmetadata",
     })
     request = urllib.request.Request(f"{_COMMONS}?{params}", headers={
-        "User-Agent": "StoryBotStudio/1.0 (https://joyfuljuniors553-source.github.io/story-bot-studio/)"})
+        "User-Agent": "StoryBotStudio/1.0"})
     with urllib.request.urlopen(request, timeout=30) as response:
         pages = json.loads(response.read().decode("utf-8")).get("query", {}).get("pages") or []
     _COMMONS_CACHE[query] = pages
@@ -245,7 +274,7 @@ def _commons_clip(scene: Scene, output_path: Path, run_dir: Path, landscape: boo
             if not query_words <= {w.lower() for w in re.findall(r"[A-Za-z]{3,}", title)}:
                 continue
             # Another stretch of a film this video already uses is fine; a film
-            # one of the channel's other videos used is not.
+            # one of the channel's other videos used is not (clip_memory_days).
             if title not in used and f"commons:{title}" in channel_clips():
                 continue
             seconds = float(meta.get("Duration", {}).get("value") or info.get("duration") or 0) or 60.0
@@ -279,7 +308,6 @@ def _commons_clip(scene: Scene, output_path: Path, run_dir: Path, landscape: boo
                 output_path.unlink(missing_ok=True)
                 continue
             used_file.write_text(json.dumps(used), encoding="utf-8")
-            remember_clip(f"commons:{title}")
             artist = re.sub(r"<[^>]+>", "", str((meta.get("Artist") or {}).get("value") or "")).strip()
             gen = run_dir / "gen"
             gen.mkdir(exist_ok=True)
@@ -290,6 +318,7 @@ def _commons_clip(scene: Scene, output_path: Path, run_dir: Path, landscape: boo
                 "source_page": str(info.get("descriptionurl") or ""),
             }), encoding="utf-8")
             print(f"[archive] {output_path.stem}: {title} at {start:.0f}s")
+            remember_clip(f"commons:{title}")
             return output_path
     raise RuntimeError(f"no archive film for {', '.join(tried) or 'this scene'}")
 
@@ -347,7 +376,9 @@ _PEOPLE_WORDS = {
     "judge", "lawyer", "attorney", "reporter", "journalist", "detective", "suspect", "prisoner",
     "inmate", "inmates", "convict", "criminal", "thief", "robber", "hands", "hand", "silhouette",
     "climber", "hiker", "tourist", "fan", "fans", "audience", "speaker", "politician",
-    # Only "doctor" was listed, so "doctors-in-an-operating-room" got through.
+}
+# strict_clip_match: only "doctor" was listed, so "doctors-in-an-operating-room" got through.
+_STRICT_PEOPLE_WORDS = _PEOPLE_WORDS | {
     "surgeon", "surgeons", "surgery", "medic", "dentist", "scientist", "researcher", "engineer",
     "technician", "astronaut", "staff", "team", "teamwork", "employee", "colleague", "coworker",
     "businesswoman", "businesspeople", "chef", "waiter", "worker", "workers", "nurses", "doctors",
@@ -355,14 +386,32 @@ _PEOPLE_WORDS = {
 
 
 def has_people(words: set[str]) -> bool:
-    """True when a clip's title or tags name a person, singular or plural."""
-    return any(word in _PEOPLE_WORDS or word.rstrip("s") in _PEOPLE_WORDS
-               or (word.endswith("es") and word[:-2] in _PEOPLE_WORDS) for word in words)
+    """True when a clip's title or tags name a person (strict_clip_match: plurals and more jobs too)."""
+    from .clip_sources import _context
+
+    if not _context["match"]:
+        return bool(words & _PEOPLE_WORDS)
+    return any(word in _STRICT_PEOPLE_WORDS or word.rstrip("s") in _STRICT_PEOPLE_WORDS
+               or (word.endswith("es") and word[:-2] in _STRICT_PEOPLE_WORDS) for word in words)
 
 
 def off_topic_words(channel=None) -> set[str]:
     """Settings this channel never shows (channels.json "clip_off_topic")."""
     return {str(w).strip().lower() for w in (getattr(channel, "clip_off_topic", ()) or ()) if str(w).strip()}
+
+
+def set_clip_context(channel=None, loose: bool = False) -> None:
+    """What this channel asks of its clips (clip_sources.set_context); defaults when not set."""
+    from .clip_sources import set_context
+
+    try:
+        memory = int(getattr(channel, "clip_memory_days", 0) or 0)
+    except (TypeError, ValueError):
+        memory = 0
+    set_context(topic=str(getattr(channel, "clip_subject", "") or ""),
+                strict=bool(getattr(channel, "clip_check_required", False)) or loose,
+                loose=loose, banned=off_topic_words(channel), channel=str(getattr(channel, "id", "") or ""),
+                memory=memory, match=bool(getattr(channel, "strict_clip_match", False)))
 
 
 def _page_words(video: dict) -> set[str]:
@@ -441,6 +490,8 @@ def fetch_scene_clip(
     from .verified_facts import is_verified_channel
 
     errors: list[str] = []
+    # Every search starts from this channel's clip settings (all off = as before).
+    set_clip_context(channel)
     fact_channel = is_verified_channel(channel)
     sources = default_sources(channel)
     if fact_channel and not getattr(channel, "clip_sources", ()) and "commons" not in sources:
@@ -452,11 +503,6 @@ def fetch_scene_clip(
                  or crime_text(f"{scene.label} {scene.line}"))
     planned = [(shot["q"], shot["must"]) for shot in _planned_shots(scene, run_dir)]
     others = planned or [(query, "") for query in _scene_queries(scene, channel)]
-    from .clip_sources import set_context
-
-    set_context(topic=str(getattr(channel, "clip_subject", "") or ""),
-                strict=bool(getattr(channel, "clip_check_required", False)),
-                banned=off_topic_words(channel), channel=str(getattr(channel, "id", "") or ""))
     for source in sources:
         try:
             if source == "commons":
@@ -476,19 +522,20 @@ def fetch_scene_clip(
                                     no_people, errors)
         except Exception as exc:
             errors.append(f"{source}: {exc}")
-    # Last resort before the scene's own picture: real footage of the channel's
-    # subject in general (a galaxy, a nebula) from NASA, checked only for
-    # showing that subject. Better than nothing moving, never off-topic.
+    # Last resort before the scene's own picture (clip_fallback_queries): real
+    # footage of the channel's subject in general (a galaxy, a nebula) from
+    # NASA, checked only for showing that subject. Never off-topic.
     fallback = [str(q).strip().lower() for q in (getattr(channel, "clip_fallback_queries", ()) or ())
                 if str(q).strip()]
     if fallback:
-        set_context(topic=str(getattr(channel, "clip_subject", "") or ""), strict=True, loose=True,
-                    banned=off_topic_words(channel), channel=str(getattr(channel, "id", "") or ""))
+        set_clip_context(channel, loose=True)
         try:
             return nasa_clip(scene, output_path, run_dir,
                              [(query, query.split()[-1]) for query in fallback], min_seconds)
         except Exception as exc:
             errors.append(f"fallback: {exc}")
+        finally:
+            set_clip_context(channel)
     detail = " | ".join(errors[-3:]) if errors else "no clip source for this scene"
     raise RuntimeError(f"No stock clip for scene '{scene.label}': {detail}")
 
@@ -552,7 +599,6 @@ def _pexels_clip(scene: Scene, output_path: Path, run_dir: Path, channel, landsc
                 _mark_used(run_dir, f"pexels:{video.get('id')}")
                 output_path.unlink(missing_ok=True)
                 continue
-            remember_clip(f"pexels:{video.get('id')}")
             creator = video.get("user") or {}
             output_path.with_suffix(".pexels.json").write_text(
                 json.dumps({
@@ -568,5 +614,6 @@ def _pexels_clip(scene: Scene, output_path: Path, run_dir: Path, channel, landsc
                 }, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            remember_clip(f"pexels:{video.get('id')}")
             return output_path
     raise RuntimeError(" | ".join(errors[-3:]) if errors else "no search phrase for this scene")

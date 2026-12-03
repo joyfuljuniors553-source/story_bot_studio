@@ -106,16 +106,6 @@ def _visuals(channel) -> str:
     return VISUAL_WORDS["still"]
 
 
-def _older_than_a_day(when: object, now: datetime) -> bool:
-    try:
-        moment = datetime.fromisoformat(str(when).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return False
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return now - moment > timedelta(hours=24)
-
-
 def _rows(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
     try:
         return conn.execute(sql, params).fetchall()
@@ -124,7 +114,7 @@ def _rows(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[sqlite
 
 
 def collect() -> dict:
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         day_start = youtube_quota_day_start().isoformat()
@@ -155,7 +145,7 @@ def collect() -> dict:
             tiktok = bool(tiktok_cfg.get("auto_upload") and (tiktok_cfg.get("zernio_api_key") or tiktok_cfg.get("access_token")))
             social = {
                 r["platform"]: dict(r) for r in _rows(
-                    conn, "SELECT platform, status, post_url, error, updated_at FROM social_uploads WHERE video_id = ?",
+                    conn, "SELECT platform, status, post_url, error FROM social_uploads WHERE video_id = ?",
                     (latest[0]["id"],),
                 )
             } if latest else {}
@@ -199,11 +189,13 @@ def collect() -> dict:
             "SELECT COUNT(*) AS n FROM videos WHERE video_url IS NOT NULL AND upload_date >= ?",
             (day_start,),
         )
+        # Only what you can still act on: a video whose files expired
+        # (files_lost) can never be uploaded, so it is not listed here.
         problems = _rows(
             conn,
             """SELECT title, channel, status, substr(COALESCE(error,''),1,180) AS error
                FROM videos
-               WHERE status IN ('upload_failed','quality_failed','files_lost')
+               WHERE status IN ('upload_failed','quality_failed')
                  AND video_url IS NULL AND hidden_at IS NULL
                ORDER BY id DESC LIMIT 6""",
         )
@@ -248,12 +240,8 @@ def collect() -> dict:
                 """SELECT v.title, v.channel, COALESCE(v.content_type,'short') AS content_type,
                           s.status, s.post_url, s.error, s.updated_at
                    FROM social_uploads s JOIN videos v ON v.id = s.video_id
-                   WHERE s.platform = 'facebook'
-                     AND (s.status = 'submitted' OR (s.status = 'failed' AND s.updated_at >= ?))
+                   WHERE s.platform = 'facebook' AND s.status IN ('submitted', 'failed')
                    ORDER BY s.updated_at DESC LIMIT 20""",
-                # A failure stays listed for a day: after that it is either fixed
-                # (the login was reconnected) or still shows on the newer videos.
-                ((now - timedelta(hours=24)).isoformat(),),
             )
         ] + [
             {"title": r["subject"], "channel": r["channel"], "kind": "Picture post",
@@ -361,10 +349,7 @@ def _thumb(item: dict) -> str:
                 if ok:
                     target.write_bytes(data.tobytes())
                     return name
-        # The live page's address (STATUS_PAGE_URL, else this bot's GitHub Pages site).
-        from src.setup_guide import SITE
-
-        site = SITE.rstrip("/")
+        site = os.getenv("STATUS_PAGE_URL", "").rstrip("/")
         if site:
             import urllib.request
 
@@ -498,15 +483,8 @@ def _platform_line(channel: dict, video: dict) -> str:
         row = (channel.get("social") or {}).get(key)
         if row and row.get("status") == "submitted":
             chips.append(chip(name, "warn", _local(video["publish_at"])) if later else chip(name, "ok"))
-        elif row and row.get("status") == "failed" and _older_than_a_day(row.get("updated_at"), now):
-            # Fixed since, or shown again on the next video: not repeated on the card.
-            continue
         elif row and row.get("status") == "failed":
-            # A Page login Facebook stopped honouring fails every post the same way:
-            # say what fixes it rather than a bare "failed".
-            error = str(row.get("error") or "").lower()
-            login = any(word in error for word in ("impersonating", "would not let this page token"))
-            chips.append(chip(name, "bad", "reconnect Facebook" if login else "failed"))
+            chips.append(chip(name, "bad", "failed"))
         elif later:
             chips.append(chip(name, "warn", _local(video["publish_at"])))
         else:
@@ -811,41 +789,6 @@ _CSS = """
 """
 
 
-
-_VERDICT = {"strong": ("ok", "Strong: keep"), "similar": ("warn", "Like our own"),
-            "weak": ("bad", "Weak: replace"), "too early": ("warn", "Too early")}
-
-
-def _competitor_report(channels: list) -> str:
-    """Our videos from competitor topics vs our own (src/competitor_report.py)."""
-    try:
-        from src.competitor_report import load
-
-        report = load()
-    except Exception:
-        report = {}
-    names = {c["id"]: c["name"] for c in channels}
-    blocks = []
-    for cid, r in (report.get("channels") or {}).items():
-        rows = "".join(
-            f"<li class='row'><div class='row-main'><div class='row-title'>{html.escape(c['name'])}</div>"
-            f"<div class='meta'>{c['videos']} of our videos · {c['views_per_day']} views/day"
-            f"{' · ' + str(c['vs_own']) + '× our own' if c['vs_own'] is not None else ''}</div></div>"
-            f"<span class='pill {_VERDICT[c['verdict']][0]}'>{_VERDICT[c['verdict']][1]}</span></li>"
-            for c in r.get("competitors") or [])
-        if not rows and not r.get("own_videos"):
-            continue
-        blocks.append(
-            f"<h3>{html.escape(names.get(cid, cid))} <small>our own topics: {r['own_videos']} videos · "
-            f"{r['own_views_per_day']} views/day</small></h3>"
-            + (f"<ul class='rows'>{rows}</ul>" if rows else "<div class='empty'>No video from a competitor topic yet.</div>"))
-    if not blocks:
-        return ""
-    made = str(report.get("made_at") or "")[:16].replace("T", " ")
-    return (f"<section class='card'><h2>Competitor topics vs our own <small>last 14 days, "
-            f"updated {made} UTC</small></h2>{''.join(blocks)}</section>")
-
-
 def render(data: dict) -> str:
     from pwa_files import HEAD_TAGS as pwa_head, INSTALL_BAR as install_bar
     now = datetime.now(timezone.utc)
@@ -891,7 +834,6 @@ def render(data: dict) -> str:
   <h2 class="section">Channels</h2>
   <div class="grid">{''.join(_card(c) for c in data['channels'])}</div>
 
-  {_competitor_report(data['channels'])}
   {_failures(data.get('failures') or [])}
   {problems}
 
@@ -990,10 +932,6 @@ def main() -> None:
         for item in extra.iterdir():
             if item.is_file() and item.name != "README.md":
                 shutil.copy2(item, out_dir / item.name)
-    # The competitor report, so the dashboard on the PC can show GitHub's numbers.
-    report = ROOT / "data" / "competitor_report.json"
-    if report.is_file():
-        shutil.copy2(report, out_dir / "competitor_report.json")
     # Stops GitHub Pages running the file through Jekyll, which would mangle it.
     (out_dir / ".nojekyll").write_text("", encoding="utf-8")
     print(f"Wrote {out_dir / 'index.html'} ({len(page) // 1024} KB)")

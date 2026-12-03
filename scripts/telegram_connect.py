@@ -46,7 +46,7 @@ def main() -> int:
         if chat.get("type") == "private":
             chats[chat["id"]] = chat.get("first_name", "")
     if not chats:
-        print("open YOUR bot (not BotFather), press Start, run again")
+        print("No message from you yet: open the bot in Telegram, press Start, send 'hi', then run this again.")
         return 1
     for chat_id, name in chats.items():
         print(f"::add-mask::{chat_id}")

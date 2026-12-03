@@ -91,7 +91,7 @@ def watch_next_block(channel, limit: int = 3) -> str:
     if not channel_id:
         return ""
     try:
-        with sqlite3.connect(settings.db_path) as conn:
+        with sqlite3.connect(settings.db_path, timeout=30) as conn:
             rows = conn.execute(
                 """SELECT title, video_url FROM videos
                    WHERE channel = ? AND video_url LIKE 'https://%' AND status IN ('uploaded', 'thumbnail_pending')

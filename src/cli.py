@@ -18,14 +18,20 @@ def _bool(value: str) -> bool:
     return value.lower() in {"1", "true", "yes", "y"}
 
 
+def _env_on(name: str) -> bool:
+    import os
+
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _more_needed(since: str) -> bool:
     """True when a channel still lacks today's videos and this run made progress.
 
-    GitHub drops most scheduled runs (30 Nov - 2 Dec: 1-2 runs a day instead of
-    10), so a run that ends with channels still short of today's Shorts starts
-    the next one itself. Only after a run that saved at least one new video:
-    a day that cannot make progress (no topics, every channel stuck) stops the
-    chain instead of looping.
+    GitHub drops many scheduled runs, so a run that ends with channels still
+    short of today's Shorts can start the next one itself (the workflow's
+    REDISPATCH=on). Only after a run that saved at least one new video: a day
+    that cannot make progress (no topics, every channel stuck) stops the chain
+    instead of looping.
     """
     import sqlite3
 
@@ -35,9 +41,11 @@ def _more_needed(since: str) -> bool:
 
     made = 0
     if since and settings.db_path.exists():
-        conn = sqlite3.connect(settings.db_path)
+        conn = sqlite3.connect(settings.db_path, timeout=30)
         try:
             made = int(conn.execute("SELECT COUNT(*) FROM videos WHERE created_at >= ?", (since,)).fetchone()[0])
+        except sqlite3.OperationalError:
+            made = 0
         finally:
             conn.close()
     short = []
@@ -55,19 +63,20 @@ def _more_needed(since: str) -> bool:
 def _isolated_channel_batch(channel_id: str, count: int, upload: str) -> bool:
     """Run one channel's Shorts in its own process with a time limit.
 
-    A channel that hangs is stopped and the next channel still gets its turn:
-    DimeHorizon stalled after every upload for a week, the whole Shorts step
-    timed out on it, and Abyssoryn (after it in the list) made nothing. What
-    the stopped process already saved (the database commits each video) stays.
-    Returns False when isolation is off (CHANNEL_TIMEOUT_MINUTES=0, the default
-    off GitHub), and the caller runs the batch in this process as before.
+    A channel that hangs is stopped and the next channel still gets its turn
+    (the studio bot: one channel stalled after every upload for a week and the
+    channels after it made nothing). What the stopped process already saved
+    stays. CHANNEL_TIMEOUT_MINUTES (per video) switches it on; unset or 0 =
+    off, and the caller runs the batch in this process as before.
     """
     import os
     import subprocess
     import sys
 
-    default = "16" if os.getenv("GITHUB_ACTIONS") else "0"
-    per_video = float(os.getenv("CHANNEL_TIMEOUT_MINUTES", default) or 0)
+    try:
+        per_video = float(os.getenv("CHANNEL_TIMEOUT_MINUTES", "0") or 0)
+    except ValueError:
+        per_video = 0
     if per_video <= 0:
         return False
     limit = int((per_video * count + 10) * 60)
@@ -82,24 +91,37 @@ def _isolated_channel_batch(channel_id: str, count: int, upload: str) -> bool:
     return True
 
 
-def main() -> None:
-    import os
-    import socket
+def _stability_settings() -> None:
+    """Opt-in limits for hangs; nothing is set when the variables are unset.
 
-    # Google's client and some uploads wait for ever when a connection stalls:
-    # on 16 Nov one upload sat silent for five hours and the run was cancelled.
-    # Every network read or write without its own timeout now gives up after
-    # this long (each chunk, not the whole upload) and the usual retry follows.
-    socket.setdefaulttimeout(float(os.getenv("NETWORK_TIMEOUT_SECONDS", "300")))
-    # A step that goes silent prints where every thread is waiting, so a hang
-    # names its own line in the run log (DimeHorizon's Shorts stalled after
-    # each upload for a week and the log only showed the timeout).
-    dump_after = int(os.getenv("STACK_DUMP_SECONDS", "2400" if os.getenv("GITHUB_ACTIONS") else "0") or 0)
+    NETWORK_TIMEOUT_SECONDS: every network read or write without its own
+    timeout gives up after this long (each chunk, not a whole upload), and the
+    usual retry follows. STACK_DUMP_SECONDS: a step still running after this
+    long prints where every thread waits, so a hang names its own line.
+    """
+    import os
+
+    try:
+        network = float(os.getenv("NETWORK_TIMEOUT_SECONDS", "0") or 0)
+    except ValueError:
+        network = 0
+    if network > 0:
+        import socket
+
+        socket.setdefaulttimeout(network)
+    try:
+        dump_after = int(float(os.getenv("STACK_DUMP_SECONDS", "0") or 0))
+    except ValueError:
+        dump_after = 0
     if dump_after > 0:
         import faulthandler
         import sys
 
         faulthandler.dump_traceback_later(dump_after, repeat=True, file=sys.stderr)
+
+
+def main() -> None:
+    _stability_settings()
     parser = argparse.ArgumentParser(description="Story YouTube Bot (multi-channel)")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -160,25 +182,35 @@ def main() -> None:
                      help="Own client_secret file for a separate upload quota (optional)")
 
     sub.add_parser("reapply-thumbnails", help="Set today's thumbnails again on YouTube (end of a daily run).")
-    sub.add_parser("guardian", help="Channel Guardian: watch every channel, fix small things, ask about big ones.")
-    sub.add_parser("telegram", help="Act on the owner's Telegram presses (Approve / Reject, /status).")
-    ap = sub.add_parser("autopilot", help="Daily SEO, thumbnails and description cleanup on every channel.")
-    ap.add_argument("--channel", default="", help="Only this channel.")
-    ap.add_argument("--video", default="", help="Trial on ONE video (with --channel): runs even when AUTOPILOT=off.")
-    ap.add_argument("--what", default="seo", choices=["seo", "thumbnail", "cleanup"],
-                    help="What the one-video trial does.")
+    keep = sub.add_parser("keep-pending", help="Copy the files of videos not yet on YouTube into a folder (the run's artifact).")
+    keep.add_argument("--to", default="keep", help="Folder to copy them into.")
     comp = sub.add_parser("competitors", help="Read competitor channels and show their best recent topics.")
     comp.add_argument("--channel", required=True, help="Our channel id.")
     comp.add_argument("--add", default="", help="Comma-separated competitor URLs/@handles to save first.")
-    crep = sub.add_parser("competitor-report",
-                          help="Our videos from competitor topics vs our own: which competitors work.")
-    crep.add_argument("--days", default="14", help="How many days of our public videos to compare.")
-    crep.add_argument("--refresh", default="true", help="false = use the saved view counts.")
     audit = sub.add_parser("audit-thumbnails",
                            help="Check every connected channel's recent videos on YouTube; set a thumbnail where one is missing.")
     audit.add_argument("--days", default="7", help="How many days of uploads to check.")
     audit.add_argument("--fix", default="true", help="false = only report, change nothing.")
     audit.add_argument("--channel", default="", help="Only this channel id (blank = all).")
+    sub.add_parser("guardian", help="Channel Guardian: watch every channel, fix small things, ask about big ones.")
+    sub.add_parser("telegram", help="Act on the owner's Telegram presses (Approve / Reject, /status).")
+    # The kids/stories bot's names for the same step (its workflow called telegram-poll).
+    sub.add_parser("telegram-poll", help="Same as telegram (the kids/stories bot's name for it).")
+    sub.add_parser("scorecard", help="Views at 24/72 h, YouTube Analytics per video, and the weekly scorecard.")
+    sub.add_parser("autopilot", help="SEO and thumbnails on every channel by themselves (once a day).")
+    qa_list = sub.add_parser("qa-list", help="Video QA reports: verdict, problems and what to fix.")
+    qa_list.add_argument("--limit", default="20")
+    qa_review = sub.add_parser("qa-review", help="Approve or reject a video waiting for QA review.")
+    qa_review.add_argument("--id", required=True, help="QA report number (qa-list).")
+    qa_review.add_argument("--decision", required=True, choices=["approve", "reject"])
+    qa_review.add_argument("--note", default="")
+    qa_review.add_argument("--by", default="cli")
+    verify_thumbs = sub.add_parser(
+        "verify-thumbnails",
+        help="Check that YouTube shows the exact thumbnail the bot stored for each recent video; put it back if not.")
+    verify_thumbs.add_argument("--days", default="7", help="How many days of stored thumbnails to check.")
+    verify_thumbs.add_argument("--fix", default="true", help="false = only report, change nothing.")
+    verify_thumbs.add_argument("--channel", default="", help="Only this channel id (blank = all).")
     retry = sub.add_parser("retry-uploads", help="Upload rendered/failed videos when internet is back.")
     retry.add_argument("--limit", default="20", help="Maximum pending videos to retry.")
 
@@ -220,6 +252,10 @@ def main() -> None:
         help="Check every image provider for one channel and say which ones work.",
     )
     imgtest.add_argument("--channel", default="kids", help="Channel id")
+
+    growth = sub.add_parser("growth", help="Growth jobs: breaking news, winners, series, A/B, comments, "
+                                           "community drafts, retention, monetization.")
+    growth.add_argument("--phase", choices=("before", "after"), required=True)
 
     sub.add_parser(
         "quota-status",
@@ -335,18 +371,22 @@ def main() -> None:
         return
     elif args.command == "daily-all":
         from .daily_runner import _can_publish, hours_since_last_short, short_videos_generated_today_count
-        from .slots import channel_slot, describe, missed_late_slot, wanted_slots
+        from .slots import channel_slot, describe, missed_late_slot, out_of_time, overdue_first, wanted_slots
 
         override = str(getattr(args, "count", "") or "").strip()
         slot = wanted_slots(args.slot)
         print(f"Build slot: {describe(slot)}")
-        for channel in load_channels():
+        # CATCH_UP_LATE_SLOTS=on: an automatic run before the first daytime slot
+        # also builds a channel whose late slot's run was lost (slots.missed_late_slot).
+        catch_up = _env_on("CATCH_UP_LATE_SLOTS") and str(args.slot).strip().lower() == "auto"
+        for channel in overdue_first(load_channels()):
             if slot is not None and channel_slot(channel) not in slot:
-                # Only an automatic run catches up a late slot that was lost.
-                if str(args.slot).strip().lower() != "auto" or not missed_late_slot(
-                        channel, hours_since_last_short(channel.id)):
+                if not catch_up or not missed_late_slot(channel, hours_since_last_short(channel.id)):
                     continue
                 print(f"[{channel.id}] catching up: its last slot's run was lost")
+            if out_of_time():
+                print(f"[{channel.id}] LEFT for the next run (this run is already long)")
+                continue
             if not _can_publish(channel):
                 # Rendering for a channel nobody signed in to only wastes the run.
                 print(f"[{channel.id}] SKIPPED not connected")
@@ -367,9 +407,11 @@ def main() -> None:
         return
     elif args.command == "page-posts":
         from .page_posts import run_daily_posts
-        from .slots import wanted_slots
+        from .slots import due_slots, wanted_slots
 
-        slot = wanted_slots(args.slot)
+        # Picture posts go out at once (not scheduled): only the slots that
+        # have begun, never the ones built ahead (BUILD_AHEAD_SLOTS).
+        slot = due_slots() if str(args.slot).strip().lower() == "auto" else wanted_slots(args.slot)
         for channel_id, status in run_daily_posts(slot=slot, dry_run=_bool(args.dry_run)):
             print(f"[{channel_id}] {status}")
         return
@@ -467,10 +509,60 @@ def main() -> None:
             print(f"  {v['ratio']:>5.1f}x  {v['views']:>9,} views  {'Short' if v['short'] else 'long '}  "
                   f"[{v['competitor_name']}] {v['title'][:70]}{used}")
         return
-    elif args.command == "competitor-report":
-        from .competitor_report import build, lines
-        for line in lines(build(days=int(args.days), refresh=str(args.refresh).lower() != "false")):
-            print(line)
+    elif args.command == "growth":
+        from . import growth as growth_jobs
+        for note in (growth_jobs.before() if args.phase == "before" else growth_jobs.after()):
+            print(note)
+        return
+    elif args.command == "guardian":
+        from .guardian import run as guardian_run
+        for note in guardian_run():
+            print(note)
+        return
+    elif args.command in ("telegram", "telegram-poll"):
+        from .telegram_commands import process
+        for note in process():
+            print(note)
+        return
+    elif args.command == "scorecard":
+        from . import scorecard
+
+        print(f"views marked at 24/72 h: {scorecard.mark_views()}")
+        for message in scorecard.fetch_analytics():
+            print(message)
+        for card in scorecard.build():
+            week, base = card["week"], card["baseline"]
+            print(f"[{card['channel']}] this week {week['videos']} Shorts, median views {week['median_views']} "
+                  f"(28 days before: {base['median_views']}); hooks: "
+                  + (", ".join(f"{k} {v['videos']} videos median {v['median_views']}" for k, v in card["hooks"].items())
+                     or "none yet"))
+        return
+    elif args.command == "autopilot":
+        from .autopilot import run_all
+        for note in run_all():
+            print(note)
+        return
+    elif args.command == "qa-list":
+        from .video_qa import recent
+        for row in recent(int(args.limit)):
+            c = row["report"].get("counts", {})
+            print(f"#{row['id']} [{row['verdict']}{'/' + row['decision'] if row.get('decision') else ''}] "
+                  f"{row['channel']} {row['content_type']} video {row.get('video_id')} ({row.get('video_status')}): "
+                  f"{row['title'][:60]} | critical {c.get('critical', 0)}, review {c.get('review', 0)}, "
+                  f"major {c.get('major', 0)}, minor {c.get('minor', 0)}")
+            for issue in row["report"].get("issues", [])[:5]:
+                where = f" scene {issue['scene']}" if issue.get("scene") else ""
+                print(f"    - [{issue['severity']}]{where} {issue['message']} -> {issue['fix']}")
+        return
+    elif args.command == "qa-review":
+        from .video_qa import decide
+        print(decide(int(args.id), args.decision, who=args.by, note=args.note))
+        return
+    elif args.command == "verify-thumbnails":
+        from .thumbnail_memory import verify_recent
+        for message in verify_recent(days=int(args.days), fix=str(args.fix).lower() != "false",
+                                     channel_id=args.channel or None):
+            print(message)
         return
     elif args.command == "audit-thumbnails":
         from .thumbnail_audit import audit
@@ -478,34 +570,13 @@ def main() -> None:
                              channel_id=args.channel or None):
             print(message)
         return
-    elif args.command == "guardian":
-        from .guardian import run
-
-        for note in run():
-            print(note)
-        return
-    elif args.command == "telegram":
-        from .telegram_commands import process
-
-        for note in process():
-            print(note)
-        return
-    elif args.command == "autopilot":
-        from . import autopilot
-        from .channels import get_channel
-
-        if args.video:
-            if not args.channel:
-                raise SystemExit("--video needs --channel")
-            limits = {"seo_limit": 0, "thumb_limit": 0, "cleanup_limit": 0}
-            limits[{"seo": "seo_limit", "thumbnail": "thumb_limit", "cleanup": "cleanup_limit"}[args.what]] = 1
-            notes = autopilot.run_channel(get_channel(args.channel), only_video=args.video, force=True, **limits)
-        elif args.channel:
-            notes = autopilot.run_channel(get_channel(args.channel))
-        else:
-            notes = autopilot.run_all()
-        for note in notes:
-            print(f"[autopilot] {note}")
+    elif args.command == "keep-pending":
+        from pathlib import Path as _Path
+        from .pending_uploads import keep_pending_files
+        kept = keep_pending_files(_Path(args.to))
+        print(f"Kept {len(kept)} file(s) of videos still waiting for YouTube:")
+        for name in kept:
+            print("  " + name)
         return
     elif args.command == "reapply-thumbnails":
         from .pending_uploads import reapply_thumbnails

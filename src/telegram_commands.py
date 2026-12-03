@@ -1,16 +1,14 @@
 """Read the owner's Telegram presses and commands, and act on them.
 
-Run by the daily GitHub run at its start (python -m src.cli telegram), so an
-approved video goes up in that same run (retry-uploads comes after it).
+Run by the daily GitHub run before it uploads (python -m src.cli telegram),
+so an approved video goes up in that same run.
 
-  qa:approve:<video id> / qa:reject:<video id>   buttons under a "waiting for approval" message
-  g:approve:<id> / g:reject:<id>                 Channel Guardian decisions
-  /approve <video id>  /reject <video id>        the same, typed
-  /status                                        today's uploads and anything waiting
+  qa:approve:<id> / qa:reject:<id>   buttons under a "waiting for approval" message
+  /approve <id>  /reject <id>         the same, typed
+  /status                             today's uploads and anything waiting
 
 Updates are read from where the last run stopped (data/telegram_offset.json,
-kept with the bot's state). Anything not from TELEGRAM_CHAT_ID is ignored. A
-blocked video can never be approved (video_qa.decide refuses it).
+kept with the bot's state). Anything not from TELEGRAM_CHAT_ID is ignored.
 """
 from __future__ import annotations
 
@@ -21,43 +19,39 @@ from datetime import datetime, timezone
 from .config import settings
 from .notifier import api, is_configured, notify
 
-
-def _offset_file():
-    return settings.root / "data" / "telegram_offset.json"
+OFFSET_FILE = settings.root / "data" / "telegram_offset.json"
 
 
 def _offset() -> int:
     try:
-        return int(json.loads(_offset_file().read_text(encoding="utf-8")).get("offset", 0))
+        return int(json.loads(OFFSET_FILE.read_text(encoding="utf-8")).get("offset", 0))
     except Exception:
         return 0
 
 
 def _save_offset(value: int) -> None:
-    path = _offset_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"offset": value}), encoding="utf-8")
+    OFFSET_FILE.parent.mkdir(parents=True, exist_ok=True)
+    OFFSET_FILE.write_text(json.dumps({"offset": value}), encoding="utf-8")
 
 
-def _decide(video_id: int, decision: str) -> str:
+def _decide(qa_id: int, decision: str) -> str:
     from .video_qa import decide
 
     try:
-        result = decide(video_id, decision == "approve")
-        return f"Video #{video_id}: {result}" + (" — it uploads in this run." if result == "approved" else ".")
+        return decide(qa_id, decision, who="telegram")
     except ValueError as exc:
-        return f"Video #{video_id}: {exc}"
+        return f"QA #{qa_id}: {exc}"
 
 
 def status_text() -> str:
     today = datetime.now(timezone.utc).date().isoformat()
     if not settings.db_path.exists():
         return "No videos yet."
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         rows = conn.execute(
             """SELECT channel, SUM(status IN ('uploaded','scheduled') AND substr(created_at,1,10) = ?),
-                      SUM(status IN ('qa_review','awaiting_approval')), SUM(status = 'daily_upload_pending'),
+                      SUM(status = 'awaiting_approval'), SUM(status = 'daily_upload_pending'),
                       SUM(status = 'quality_failed' AND substr(created_at,1,10) = ?)
                FROM videos WHERE hidden_at IS NULL GROUP BY channel""", (today, today)).fetchall()
     finally:
@@ -93,12 +87,9 @@ def process() -> list[str]:
             if len(parts) == 3 and parts[0] == "qa" and parts[1] in ("approve", "reject") and parts[2].isdigit():
                 answer = _decide(int(parts[2]), parts[1])
             elif len(parts) == 3 and parts[0] == "g" and parts[1] in ("approve", "reject") and parts[2].isdigit():
-                try:
-                    from .guardian import decide as guardian_decide
+                from .guardian import decide as guardian_decide
 
-                    answer = guardian_decide(int(parts[2]), parts[1], who="telegram")
-                except ImportError:
-                    answer = "The Guardian is not installed on this bot."
+                answer = guardian_decide(int(parts[2]), parts[1], who="telegram")
             try:
                 api("answerCallbackQuery", {"callback_query_id": callback["id"], "text": answer[:190]})
             except Exception:
@@ -118,6 +109,5 @@ def process() -> list[str]:
                 notes.append(f"[telegram] {answer}")
             elif command in ("/status", "/start"):
                 notify(status_text())
-                notes.append("[telegram] status sent")
     _save_offset(offset)
     return notes or ["[telegram] no new presses"]

@@ -16,31 +16,6 @@ else:
 load_dotenv(ROOT / ".env")
 
 
-def _wait_for_the_database() -> None:
-    """Every sqlite connection in the bot waits up to 30 s for a lock (not 5 s).
-
-    The dashboard reads the database while jobs (uploads, the Guardian, the
-    autopilot) write to it; with sqlite's default 5 s a page failed with
-    "database is locked" whenever a write took a little longer. Set once here,
-    since every module imports config first.
-    """
-    import sqlite3
-
-    if getattr(sqlite3.connect, "_waits", False):
-        return
-    plain = sqlite3.connect
-
-    def connect(*args, **kwargs):
-        kwargs.setdefault("timeout", 30)
-        return plain(*args, **kwargs)
-
-    connect._waits = True
-    sqlite3.connect = connect
-
-
-_wait_for_the_database()
-
-
 def _resolve_bin(env_val: str | None, exe_name: str) -> str:
     """Prefer a valid env path, then a bundled bin/ next to the app, then PATH."""
     if env_val and Path(env_val).exists():
@@ -49,6 +24,17 @@ def _resolve_bin(env_val: str | None, exe_name: str) -> str:
     if bundled.exists():
         return str(bundled)
     return exe_name.replace(".exe", "")
+
+
+def _telegram_file(key: str) -> str:
+    """One value from credentials/telegram.json; "" when the file or key is missing."""
+    try:
+        import json
+
+        value = json.loads((ROOT / "credentials" / "telegram.json").read_text(encoding="utf-8")).get(key)
+        return str(value or "").strip()
+    except Exception:
+        return ""
 
 
 @dataclass(frozen=True)
@@ -74,10 +60,6 @@ class Settings:
     # Open with a 3-5 second montage of the whole video under the hook line, so
     # a viewer sees at once what the video holds (most left at 0:02 before).
     enable_preview: bool = os.getenv("ENABLE_PREVIEW", "true").lower() == "true"
-    # A Short shows its own thumbnail for half a second at the start and about a
-    # second at its midpoint (video.add_cover_frame): the Shorts tab shows the
-    # video's middle frame, not the uploaded thumbnail.
-    enable_cover_frame: bool = os.getenv("ENABLE_COVER_FRAME", "true").lower() == "true"
     transition_seconds: float = float(os.getenv("TRANSITION_SECONDS", "0.45"))
     # Sharpen + vignette + gentle grade. Free image providers cap at about half
     # of 1080p, so this pass is what stops the upscale from looking soft.
@@ -107,6 +89,9 @@ class Settings:
     edge_voice: str = os.getenv("EDGE_TTS_VOICE", "en-US-AriaNeural")
     edge_rate: str = os.getenv("EDGE_TTS_RATE", "+0%")
     edge_volume: str = os.getenv("EDGE_TTS_VOLUME", "+0%")
+    # The Urdu voice rushes at its normal pace; a little slower sounds like a
+    # narrator. Used when a channel sets no rate of its own.
+    urdu_rate: str = os.getenv("URDU_TTS_RATE", "-8%")
     ffmpeg_bin: str = _resolve_bin(os.getenv("FFMPEG_BIN"), "ffmpeg.exe")
     ffprobe_bin: str = _resolve_bin(os.getenv("FFPROBE_BIN"), "ffprobe.exe")
     enable_background_music: bool = os.getenv("ENABLE_BACKGROUND_MUSIC", "true").lower() == "true"
@@ -172,29 +157,26 @@ class Settings:
     google_image_api_key: str = os.getenv("GOOGLE_IMAGE_API_KEY", "")
     google_image_cx: str = os.getenv("GOOGLE_IMAGE_CX", "")
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
-    # A second key from ANOTHER Google project, used when the first one's daily
-    # quota is full (429). Free limits are per project, so a key from the same
-    # project adds nothing.
-    gemini_api_key_2: str = os.getenv("GEMINI_API_KEY_2", "")
+    # More free keys from OTHER Google projects (each its own daily quota).
+    gemini_extra_keys: str = ",".join(k for k in (os.getenv("GEMINI_API_KEY_2", ""), os.getenv("GEMINI_API_KEY_3", "")) if k)
     # How many freshly written kids topics to add each day, on top of the
     # built-in bank. 0 turns it off and the channel goes back to bank-only.
     kids_fresh_topics_per_day: int = int(os.getenv("KIDS_FRESH_TOPICS_PER_DAY", "2"))
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
+    # The model for GEMINI_API_KEY_2 only (a key made after Nov 2026 cannot use
+    # the older models: 404). Blank = that key uses the same models as the rest.
+    gemini_api_key_2: str = os.getenv("GEMINI_API_KEY_2", "")
+    gemini_model_2: str = os.getenv("GEMINI_MODEL_2", "").strip()
     # Second free Gemini model tried when the primary model's daily free quota
     # is exhausted. On the free tier each model has its OWN daily limit, so a
     # different model on the same key keeps scripts flowing. Blank = skip.
     # Comma-separated; tried in order. gemini-2.0-flash was retired (404).
     gemini_fallback_model: str = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash,gemini-flash-lite-latest")
-    # Tried after the models above. On 2 Dec every listed flash model answered
-    # 503 (high demand) and gemini-2.5-* is closed to new users (404), while
-    # this preview model still answered; a busy day then reached Groq only
-    # after a minute and a half of refusals.
-    gemini_extra_models: str = os.getenv("GEMINI_EXTRA_MODELS", "gemini-3-flash-preview")
     # Free script fallbacks used before falling back to paid OpenAI.
     # Groq free tier is generous + fast (needs a free key). Pollinations text is
     # free and needs NO key, matching the free image path.
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
-    groq_model: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    groq_model: str = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
     enable_pollinations_text: bool = os.getenv("ENABLE_POLLINATIONS_TEXT", "true").lower() == "true"
     youtube_client_secret_file: Path = ROOT / os.getenv("YOUTUBE_CLIENT_SECRET_FILE", "client_secret.json")
     youtube_token_file: Path = ROOT / os.getenv("YOUTUBE_TOKEN_FILE", "token.json")
@@ -226,8 +208,10 @@ class Settings:
     # Comma-separated Google Trends geo codes; the world news + Reddit sources
     # are always added on top. Blank-safe — a bad code just skips that source.
     trending_geos: str = os.getenv("TRENDING_GEOS", "US,GB,IN,PK,AE")
-    telegram_bot_token: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
-    telegram_chat_id: str = os.getenv("TELEGRAM_CHAT_ID", "")
+    # .env first; without it credentials/telegram.json ({"token", "chat_id"}),
+    # where the kids bot keeps them.
+    telegram_bot_token: str = os.getenv("TELEGRAM_BOT_TOKEN") or _telegram_file("token")
+    telegram_chat_id: str = os.getenv("TELEGRAM_CHAT_ID") or _telegram_file("chat_id")
 
 
 settings = Settings()

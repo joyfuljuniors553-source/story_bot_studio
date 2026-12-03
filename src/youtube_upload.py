@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,26 +21,10 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",  # read the connected channel's name to verify it
 ]
-# Changing a video after upload (private -> scheduled/public once its thumbnail
-# is on) needs more than youtube.upload. New sign-ins ask for it; older logins
-# without it still upload, the way they did before (see can_update).
-UPDATE_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
-LOGIN_SCOPES = [*SCOPES, UPDATE_SCOPE]
-_UPDATE_SCOPES = ("/auth/youtube", "/auth/youtube.force-ssl", "/auth/youtubepartner")
-
-
-def can_update(token_file: Path | None = None) -> bool:
-    """True when this channel's login may change a video after upload."""
-    import json
-
-    token_file = token_file or settings.youtube_token_file
-    try:
-        scopes = json.loads(Path(token_file).read_text(encoding="utf-8")).get("scopes") or []
-    except Exception:
-        return False
-    if isinstance(scopes, str):
-        scopes = scopes.split()
-    return any(str(s).endswith(_UPDATE_SCOPES) for s in scopes)
+# Asked for when a channel is (re)connected: also lets the bot change a video's
+# privacy (release a video held private until its thumbnail is set).
+MANAGE_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
+CONNECT_SCOPES = [*SCOPES, MANAGE_SCOPE]
 
 
 # YouTube refuses a description over 5000 bytes or with < or > in it
@@ -73,8 +58,8 @@ def _credentials(client_secret_file: Path | None = None, token_file: Path | None
     token_file = token_file or settings.youtube_token_file
     creds = None
     if token_file.exists():
-        # The login's own granted scopes: refreshing with SCOPES alone would
-        # drop the update scope a newer sign-in carries.
+        # The scopes this login was granted (an older login has no MANAGE_SCOPE;
+        # asking a refresh for more than was granted would fail).
         creds = Credentials.from_authorized_user_file(str(token_file))
     if creds and creds.expired and creds.refresh_token:
         creds.refresh(Request())
@@ -90,10 +75,21 @@ def _credentials(client_secret_file: Path | None = None, token_file: Path | None
                 "cannot open a browser. Connect the channel on your PC first, "
                 "then re-run scripts/setup_github_actions.py."
             )
-        flow = InstalledAppFlow.from_client_secrets_file(str(client_secret_file), LOGIN_SCOPES)
+        flow = InstalledAppFlow.from_client_secrets_file(str(client_secret_file), CONNECT_SCOPES)
         creds = flow.run_local_server(port=0)
         token_file.write_text(creds.to_json(), encoding="utf-8")
     return creds
+
+
+def can_manage(token_file: Path | None) -> bool:
+    """True when this login may change a video's privacy (MANAGE_SCOPE or full youtube)."""
+    import json as _json
+
+    try:
+        scopes = set(_json.loads(Path(token_file).read_text(encoding="utf-8")).get("scopes") or [])
+    except Exception:
+        return False
+    return bool(scopes & {MANAGE_SCOPE, "https://www.googleapis.com/auth/youtube"})
 
 
 def _youtube(client_secret_file: Path | None = None, token_file: Path | None = None):
@@ -101,8 +97,7 @@ def _youtube(client_secret_file: Path | None = None, token_file: Path | None = N
 
 
 def set_thumbnail(video_id: str, thumbnail_path: Path, attempts: int = 4,
-                  client_secret_file: Path | None = None, token_file: Path | None = None,
-                  channel_id: str = "") -> None:
+                  client_secret_file: Path | None = None, token_file: Path | None = None) -> None:
     youtube = _youtube(client_secret_file, token_file)
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
@@ -111,14 +106,6 @@ def set_thumbnail(video_id: str, thumbnail_path: Path, attempts: int = 4,
                 videoId=video_id,
                 media_body=MediaFileUpload(str(thumbnail_path), mimetype="image/jpeg"),
             ).execute()
-            # Kept so a later run can check that YouTube shows this very card,
-            # and set it again if not (thumbnail_memory).
-            try:
-                from .thumbnail_memory import remember
-
-                remember(video_id, Path(thumbnail_path), token_file=token_file, channel_id=channel_id)
-            except Exception as exc:
-                print(f"[thumb-memory] {video_id}: not remembered ({exc})")
             return
         except Exception as exc:
             last_error = exc
@@ -183,16 +170,34 @@ def upload_video(video_path: Path, thumbnail_path: Path, metadata: dict[str, obj
         check = check_thumbnail(thumbnail_path)
         if not check.ok:
             raise ThumbnailNotReady(f"thumbnail failed its check: {check.summary}")
-        if can_update(token_file):
+        if can_manage(token_file):
+            # Up private, thumbnail, then released (scheduled / public).
             status_body = {"privacyStatus": "private", "selfDeclaredMadeForKids": made_for_kids}
         else:
-            # This login may upload but not change a video afterwards, so a
-            # private video could never be released: upload it scheduled, as
-            # before, and set the checked thumbnail right after. Reconnecting
-            # the channel on the dashboard grants the update permission.
-            print("[upload] this channel's login cannot change a video after upload; "
-                  "uploading it scheduled (reconnect the channel to hold it private)")
-            required = False
+            # This login cannot change privacy later, so a held video could never
+            # be released. Upload it already scheduled (private until then) and
+            # set the thumbnail right away; publishAt is at least an hour ahead,
+            # which leaves the end-of-run thumbnail pass time to retry.
+            if "publishAt" not in final_status:
+                final_status = {**final_status, "privacyStatus": "private",
+                                "publishAt": (datetime.now(timezone.utc) + timedelta(hours=1))
+                                .isoformat().replace("+00:00", "Z")}
+            status_body = final_status
+            print("[upload] this YouTube login cannot change privacy; uploading scheduled. "
+                  "Reconnect the channel on the dashboard to keep videos private until their thumbnail is on.")
+
+    # AI disclosure (policy_check.py, F094): realistic AI-made scenes are marked
+    # "altered or synthetic content". Never stops an upload.
+    synthetic = None
+    try:
+        from .policy_check import contains_synthetic_media
+
+        synthetic = contains_synthetic_media(channel, video_path, metadata)
+        if synthetic is not None:
+            status_body = {**status_body, "containsSyntheticMedia": bool(synthetic)}
+            final_status = {**final_status, "containsSyntheticMedia": bool(synthetic)}
+    except Exception as exc:
+        print(f"[upload] AI disclosure not decided: {exc}")
 
     youtube = _youtube(client_secret_file, token_file)
     request = youtube.videos().insert(
@@ -222,11 +227,26 @@ def upload_video(video_path: Path, thumbnail_path: Path, metadata: dict[str, obj
         progress_callback(100)
     video_id = response["id"]
     video_url = f"https://www.youtube.com/watch?v={video_id}"
+    remember_uploaded_title(token_file, str(metadata["title"]), video_url)
+    if synthetic is not None:
+        try:
+            from .policy_check import remember_disclosure
+
+            remember_disclosure(video_url, channel, bool(synthetic))
+        except Exception:
+            pass
+    # Saved before the thumbnail is set: if setting it fails, the later check
+    # still knows which card belongs on this video and puts it on.
+    try:
+        from .thumbnail_memory import remember
+
+        remember(video_url, channel, thumbnail_path)
+    except Exception as exc:
+        print(f"[thumbnail-memory] could not store the card of {video_url}: {exc}")
 
     if upload_thumbnail:
         try:
-            set_thumbnail(video_id, thumbnail_path, client_secret_file=client_secret_file, token_file=token_file,
-                          channel_id=str(getattr(channel, "id", "") or ""))
+            set_thumbnail(video_id, thumbnail_path, client_secret_file=client_secret_file, token_file=token_file)
         except Exception as exc:
             held = " (video kept private until its thumbnail is set)" if required else ""
             raise ThumbnailUploadError(video_url, f"{exc}{held}") from exc
@@ -237,70 +257,111 @@ def upload_video(video_path: Path, thumbnail_path: Path, metadata: dict[str, obj
             raise ThumbnailUploadError(
                 video_url, f"thumbnail is set, but releasing the private video failed: {exc}"
             ) from exc
+    if (channel is not None and upload_thumbnail
+            and final_status.get("privacyStatus") == "public" and not final_status.get("publishAt")):
+        # Public right away: check in a few seconds that YouTube shows our card.
+        # A scheduled video is checked by the end-of-run pass once it is public.
+        from .thumbnail_memory import verify_later
+
+        verify_later(video_url, channel)
     return video_url
 
 
-TITLE_LIMIT = 100
-TAGS_CHAR_LIMIT = 500
+# ---------------------------------------------------------------------------
+# Duplicate guard against the channel itself.
+#
+# The bot's own database is the first duplicate check, but a database can be
+# lost or start blank (a new GitHub repo, a restored PC, a missing bot-state
+# branch), and then the bot happily remakes topics that are already on the
+# channel. Before every upload the channel's real upload list is read once per
+# run (private and scheduled videos included, about 1 quota unit per 50 videos)
+# and a video whose title matches one already there is not uploaded again.
+# ---------------------------------------------------------------------------
+
+_UPLOADED_TITLES: dict[str, dict[str, str]] = {}
+_TITLE_WORD = re.compile(r"[^\W_]+", re.UNICODE)
 
 
-def check_snippet_limits(title: str | None = None, description: str | None = None,
-                         tags: list[str] | None = None) -> list[str]:
-    """YouTube's own limits for a video's title, description and tags; [] when fine."""
-    problems: list[str] = []
-    if title is not None:
-        if not title.strip():
-            problems.append("title is empty")
-        if len(title) > TITLE_LIMIT:
-            problems.append(f"title is {len(title)} characters (limit {TITLE_LIMIT})")
-        if "<" in title or ">" in title:
-            problems.append("title may not contain < or >")
-    if description is not None and len(description.encode("utf-8")) > 5000:
-        problems.append(f"description is {len(description.encode('utf-8'))} bytes (limit 5000)")
-    if tags is not None:
-        if any(not isinstance(tag, str) for tag in tags):
-            problems.append("every tag must be text")
-        else:
-            # YouTube counts a tag with a space as if it were quoted (+2).
-            used = sum(len(t) + (2 if " " in t else 0) for t in tags) + max(0, len(tags) - 1)
-            if used > TAGS_CHAR_LIMIT:
-                problems.append(f"tags use {used} characters (limit {TAGS_CHAR_LIMIT})")
-            if any("<" in t or ">" in t for t in tags):
-                problems.append("tags may not contain < or >")
-    return problems
+def normalize_title(title: str) -> str:
+    """The part of a title that names the video: no '| Channel' suffix, no
+    hashtags, no emoji or punctuation, lower case."""
+    core = str(title or "").split("|", 1)[0]
+    core = re.sub(r"#\S+", " ", core)
+    return " ".join(_TITLE_WORD.findall(core.lower()))
 
 
-def update_snippet(channel, video_id: str, title: str | None = None, description: str | None = None,
-                   tags: list[str] | None = None) -> dict:
-    """Change an uploaded video's title / description / tags on YouTube.
+def _titles_match(left: str, right: str) -> bool:
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    a, b = set(left.split()), set(right.split())
+    # Same words in a different order or with one small word changed.
+    return min(len(a), len(b)) >= 4 and len(a & b) / len(a | b) >= 0.85
 
-    The current snippet is read first so the category and anything not being
-    changed stay as they are. Raises ValueError when YouTube's limits are broken.
-    """
-    problems = check_snippet_limits(title, description, tags)
-    if problems:
-        raise ValueError("; ".join(problems))
-    if not can_update(channel.token_path):
-        raise RuntimeError("this channel's YouTube login cannot change a video after upload; reconnect it")
-    youtube = _youtube(channel.client_secret_path, channel.token_path)
-    items = youtube.videos().list(part="snippet", id=video_id).execute().get("items") or []
-    if not items:
-        raise LookupError(f"video {video_id} is not on this login's channel")
-    snippet = items[0]["snippet"]
-    body = {"title": snippet.get("title"), "description": snippet.get("description", ""),
-            "categoryId": snippet.get("categoryId") or str(getattr(channel, "category_id", "22")),
-            "tags": snippet.get("tags") or []}
-    for key in ("defaultLanguage", "defaultAudioLanguage"):
-        if snippet.get(key):
-            body[key] = snippet[key]
-    if title is not None:
-        body["title"] = title
-    if description is not None:
-        body["description"] = youtube_description(description)
-    if tags is not None:
-        body["tags"] = list(tags)
-    youtube.videos().update(part="snippet", body={"id": video_id, "snippet": body}).execute()
-    return {"title": body["title"], "description": body["description"], "tags": body["tags"]}
+
+def _token_key(token_file: Path | None) -> str:
+    return str(Path(token_file or settings.youtube_token_file).resolve())
+
+
+def channel_uploaded_titles(channel) -> dict[str, str]:
+    """normalized title -> video URL for every upload on this channel."""
+    token_file = channel.token_path if channel is not None else None
+    key = _token_key(token_file)
+    if key in _UPLOADED_TITLES:
+        return _UPLOADED_TITLES[key]
+    client_secret_file = channel.client_secret_path if channel is not None else None
+    youtube = _youtube(client_secret_file, token_file)
+    items = youtube.channels().list(part="contentDetails", mine=True).execute().get("items") or []
+    titles: dict[str, str] = {}
+    if items:
+        playlist = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+        page_token = None
+        while True:
+            page = youtube.playlistItems().list(
+                part="snippet", playlistId=playlist, maxResults=50, pageToken=page_token,
+            ).execute()
+            for item in page.get("items") or []:
+                snippet = item.get("snippet") or {}
+                video_id = (snippet.get("resourceId") or {}).get("videoId")
+                normalized = normalize_title(snippet.get("title", ""))
+                if video_id and normalized:
+                    titles.setdefault(normalized, f"https://www.youtube.com/watch?v={video_id}")
+            page_token = page.get("nextPageToken")
+            if not page_token:
+                break
+    _UPLOADED_TITLES[key] = titles
+    print(f"[duplicate-check] {getattr(channel, 'id', 'default')}: {len(titles)} videos already on YouTube")
+    return titles
+
+
+def remember_uploaded_title(token_file: Path | None, title: str, video_url: str) -> None:
+    """Add a fresh upload to the cached list so the same run cannot repeat it."""
+    cached = _UPLOADED_TITLES.get(_token_key(token_file))
+    normalized = normalize_title(title)
+    if cached is not None and normalized:
+        cached.setdefault(normalized, video_url)
+
+
+def find_youtube_title_duplicate(channel, title: str) -> str | None:
+    """URL of a video on the channel with the same title, or None.
+
+    If YouTube cannot be read (quota, network) the upload is not blocked: the
+    database checks still ran, and a missed upload costs more than a rare repeat."""
+    wanted = normalize_title(title)
+    if not wanted:
+        return None
+    try:
+        titles = channel_uploaded_titles(channel)
+    except Exception as exc:
+        print(f"[duplicate-check] could not read the channel's uploads, not checked: {exc}")
+        return None
+    if wanted in titles:
+        return titles[wanted]
+    for existing, url in titles.items():
+        if _titles_match(wanted, existing):
+            return url
+    return None
 
 
 def _set_status(youtube, video_id: str, status: dict[str, object]) -> None:
@@ -320,6 +381,9 @@ def release_video(video_url: str, channel, publish_at: str | datetime | None) ->
         when = datetime.fromisoformat(when.replace("Z", "+00:00"))
     if isinstance(when, datetime) and when.tzinfo is None:
         when = when.replace(tzinfo=timezone.utc)
+    if not can_manage(channel.token_path):
+        raise RuntimeError("this YouTube login cannot change a video's privacy: reconnect the channel on the "
+                           "dashboard (Connect & verify) to give the bot that permission")
     status: dict[str, object] = {"selfDeclaredMadeForKids": bool(channel.made_for_kids)}
     # publishAt must lie ahead; a slot that passed while the video waited goes live now.
     if isinstance(when, datetime) and when > datetime.now(timezone.utc) + timedelta(minutes=10):
@@ -328,9 +392,15 @@ def release_video(video_url: str, channel, publish_at: str | datetime | None) ->
     else:
         when = None
         status["privacyStatus"] = channel.privacy
-    if not can_update(channel.token_path):
-        raise RuntimeError("this channel's YouTube login cannot change a video after upload; "
-                           "reconnect the channel on the dashboard, then the video is released")
+    # videos.update(part=status) clears fields it is not sent: keep the AI disclosure.
+    try:
+        from .policy_check import disclosure_for
+
+        synthetic = disclosure_for(video_id, channel)
+        if synthetic is not None:
+            status["containsSyntheticMedia"] = bool(synthetic)
+    except Exception:
+        pass
     _set_status(_youtube(channel.client_secret_path, channel.token_path), video_id, status)
     return when
 

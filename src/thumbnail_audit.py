@@ -48,16 +48,31 @@ def _picture(video_id: str, name: str):
     return None if image is None else cv2.resize(image, (48, 36), interpolation=cv2.INTER_AREA).astype(float)
 
 
+def shorts_card_shown(video_id: str) -> bool | None:
+    """Does the Shorts shelf have the custom thumbnail? None when it cannot be told.
+
+    The Shorts lists do not use hqdefault but sardefault.jpg, YouTube's own
+    copy of the custom thumbnail for Shorts. A thumbnail set within the first
+    minutes of an upload can land on hqdefault but never make that copy, and the
+    shelf then shows a video frame. Setting the thumbnail again makes it."""
+    request = urllib.request.Request(f"https://i.ytimg.com/vi/{video_id}/sardefault.jpg",
+                                     headers={"User-Agent": "Mozilla/5.0 story-bot-studio"})
+    try:
+        with urllib.request.urlopen(request, timeout=20):
+            return True
+    except urllib.error.HTTPError as exc:
+        return False if exc.code == 404 else None
+    except Exception:
+        return None
+
+
 def thumbnail_state(video_id: str) -> str:
     """'custom', 'missing' (YouTube shows one of its own frames) or 'unknown' (not public yet)."""
     shown = _picture(video_id, "hqdefault")
     if shown is None:
         return "unknown"
     differences = []
-    # hq1 is YouTube's frame from the start and hq2 from the middle, and every
-    # Short now shows its own thumbnail at both (video.add_cover_frame): they
-    # look like the card, and good thumbnails were called missing because of it.
-    for name in ("hq3",):
+    for name in ("hq1", "hq2", "hq3"):
         frame = _picture(video_id, name)
         if frame is not None:
             differences.append(float(abs(shown - frame).mean()))
@@ -69,7 +84,7 @@ def thumbnail_state(video_id: str) -> str:
 # ------------------------------------------------------------------ records
 
 def _conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.execute(
         """CREATE TABLE IF NOT EXISTS thumbnail_audit (
                video_id TEXT PRIMARY KEY, channel TEXT NOT NULL, title TEXT,
@@ -143,6 +158,21 @@ def _duration_seconds(value: str) -> int:
     return ((d * 24 + h) * 60 + m) * 60 + s
 
 
+# YouTube copies a Short's custom thumbnail to the Shorts lists some time after
+# it goes public. Checked 22 minutes after release, the copy was not there yet,
+# so a correct map card was replaced by a generic one (Atlas Novera, 2 Dec 2026).
+SHELF_SETTLE = timedelta(hours=6)
+
+
+def _public_for(video: dict) -> timedelta:
+    """How long the video has been out (0 when unknown)."""
+    try:
+        since = datetime.fromisoformat(str(video.get("published") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return timedelta(0)
+    return max(timedelta(0), datetime.now(timezone.utc) - since)
+
+
 def recent_uploads(channel, days: int) -> list[dict]:
     """This account's videos uploaded in the last `days` (YouTube's own list)."""
     from .youtube_upload import _youtube
@@ -169,6 +199,8 @@ def recent_uploads(channel, days: int) -> list[dict]:
         "title": video["snippet"].get("title", ""),
         "privacy": video["status"].get("privacyStatus", ""),
         "publish_at": video["status"].get("publishAt"),
+        # Upload time, or once a scheduled video is out, the moment it went public.
+        "published": video["snippet"].get("publishedAt", ""),
         "short": _duration_seconds(video["contentDetails"].get("duration", "")) <= 180,
     } for video in details.get("items", [])]
 
@@ -176,7 +208,7 @@ def recent_uploads(channel, days: int) -> list[dict]:
 # ------------------------------------------------------------------ fixing
 
 def _bot_row(video_id: str):
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         return conn.execute(
@@ -203,8 +235,16 @@ def thumbnail_for(channel, video: dict) -> Path:
     """A checked 1280x720 thumbnail for this video, made if necessary."""
     from .lessons import load_lesson_for
     from .thumbnail_check import ThumbnailNotReady, check_thumbnail
-    from .pipeline import channel_thumbnail
+    from .thumbnails import create_thumbnail
 
+    try:
+        from .ab_thumbnails import active_test_card
+
+        testing = active_test_card(video["id"])
+        if testing is not None:
+            return testing  # a thumbnail A/B test decides which card is up
+    except Exception:
+        pass
     content_type = "short" if video.get("short") else "long"
     row = _bot_row(video["id"])
     if row is not None:
@@ -216,9 +256,28 @@ def thumbnail_for(channel, video: dict) -> Path:
                 github_artifacts.restore_run_files(own.parent)
             except Exception:
                 pass
-        if own.is_file() and check_thumbnail(own).ok:
+        from .style_match import style_ok
+
+        if own.is_file() and check_thumbnail(own).ok and style_ok(own, channel)[0]:
             return own
         content_type = row["content_type"] or content_type
+    # The card stored at upload time (the run's files are gone on GitHub),
+    # only when it was made for this same channel.
+    from .thumbnail_memory import card_for
+
+    stored = card_for(video["id"], channel)
+    if stored is not None:
+        from PIL import Image
+
+        with Image.open(stored) as card:
+            portrait = card.height > card.width
+        if portrait != bool(video.get("short")):
+            stored = None  # a 16:9 card on a Short (or the reverse) is never set
+    if stored is not None and check_thumbnail(stored).ok:
+        from .style_match import style_ok
+
+        if style_ok(stored, channel)[0]:
+            return stored
     out = settings.root / "runs" / "thumbnail_audit" / f"{video['id']}.jpg"
     out.parent.mkdir(parents=True, exist_ok=True)
     lesson = None
@@ -228,11 +287,75 @@ def thumbnail_for(channel, video: dict) -> Path:
         except Exception:
             lesson = None
     lesson = lesson or _title_lesson(video["title"], channel)
-    made = channel_thumbnail(lesson, channel, out, None, content_type)
+    made = Path(create_thumbnail(lesson, None, out, channel, content_type))
     check = check_thumbnail(made)
     if not check.ok:
         raise ThumbnailNotReady(check.summary)
+    from .style_match import style_ok
+
+    styled, problem = style_ok(made, channel)
+    if not styled:
+        raise ThumbnailNotReady(problem)
     return made
+
+
+def _own_card_off_style(channel, video_id: str) -> str:
+    """Why the bot's own card for a video is not in the channel's style ('' = fine or unknown)."""
+    from .style_match import DESIGNED_STYLES, style_ok
+
+    if str(getattr(channel, "thumbnail_style", "") or "") not in DESIGNED_STYLES:
+        return ""
+    try:
+        from .ab_thumbnails import active_test_card
+
+        if active_test_card(video_id) is not None:
+            return ""
+    except Exception:
+        pass
+    row = _bot_row(video_id)
+    if row is None:
+        return ""
+    own = Path(str(row["thumbnail_path"] or ""))
+    if not own.is_file():
+        try:
+            from . import github_artifacts
+
+            github_artifacts.restore_run_files(own.parent)
+        except Exception:
+            return ""
+    if not own.is_file():
+        return ""
+    return style_ok(own, channel)[1]
+
+
+def _release_pending(video: dict) -> bool:
+    """A bot video that sits private only because its release was refused."""
+    if video.get("privacy") != "private" or video.get("publish_at"):
+        return False
+    row = _bot_row(video["id"])
+    return bool(row is not None and row["status"] in ("uploaded", "scheduled", "thumbnail_pending") and row["publish_at"])
+
+
+def _release_held(channel, video: dict) -> str | None:
+    """Release a bot video left private because its release was refused. None = nothing to do."""
+    if video.get("privacy") != "private" or video.get("publish_at"):
+        return None
+    row = _bot_row(video["id"])
+    if row is None or row["status"] not in ("uploaded", "scheduled", "thumbnail_pending") or not row["publish_at"]:
+        return None  # not held by the bot: a video you made private yourself stays private
+    from .youtube_upload import can_manage, release_video
+
+    if not can_manage(channel.token_path):
+        return "held private; reconnect the channel on the dashboard so the bot may release it"
+    when = release_video(f"https://www.youtube.com/watch?v={video['id']}", channel, row["publish_at"])
+    from .db import mark_scheduled, mark_uploaded
+
+    url = f"https://www.youtube.com/watch?v={video['id']}"
+    if when is not None:
+        mark_scheduled(int(row["id"]), url, when.isoformat())
+        return f"released: scheduled for {when.isoformat()}"
+    mark_uploaded(int(row["id"]), url)
+    return "released: public now"
 
 
 def audit(days: int = 7, fix: bool = True, channel_id: str | None = None) -> list[str]:
@@ -258,32 +381,57 @@ def audit(days: int = 7, fix: bool = True, channel_id: str | None = None) -> lis
             except Exception as exc:
                 messages.append(f"{tag} could not list the channel's videos: {exc}")
                 continue
-            fixes, counts = 0, {"custom": 0, "missing": 0, "unknown": 0, "fixed": 0}
-            from . import thumbnail_memory
-
+            fixes, counts = 0, {"custom": 0, "missing": 0, "unknown": 0, "fixed": 0, "restyled": 0}
             for video in videos:
+                state = thumbnail_state(video["id"])
                 kind = "Short" if video["short"] else "long"
                 label = f"{tag} {video['id']} ({kind}) '{video['title'][:50]}'"
-                if thumbnail_memory.known(video["id"]):
-                    # The card the bot set is remembered: YouTube's picture is
-                    # compared with it, and it is set again if another shows.
-                    result, note = thumbnail_memory.check(video["id"], channel, fix=fix)
-                    state = {"verified": "custom", "not_public": "unknown"}.get(result, "missing")
-                    if result == "fixed":
-                        counts["missing"] += 1
-                        counts["fixed"] += 1
-                        _record(video["id"], base.id, video["title"], "fixed", "stored card set again",
-                                fixed=True)
-                        messages.append(f"{label}: another picture was shown; our stored card set again")
-                    elif state in ("custom", "unknown"):
-                        counts[state] += 1
-                        _record(video["id"], base.id, video["title"], state, note)
-                    else:
-                        counts["missing"] += 1
-                        _record(video["id"], base.id, video["title"], result, note)
-                        messages.append(f"{label}: {result}: {note}")
-                    continue
-                state = thumbnail_state(video["id"])
+                if (state == "custom" and video["short"] and video.get("privacy") == "public"
+                        and _public_for(video) >= SHELF_SETTLE
+                        and shorts_card_shown(video["id"]) is False):
+                    # Custom thumbnail on the video, but the Shorts lists show a frame.
+                    messages.append(f"{label}: the Shorts lists show a frame instead of the thumbnail; setting it again")
+                    state = "missing"
+                if state == "unknown":
+                    # A held video gets a card in the channel's style before it goes out.
+                    fixed_at, _ = _previous(video["id"])
+                    off = "" if fixed_at else _own_card_off_style(channel, video["id"])
+                    if (off and fix and _release_pending(video) and thumbnail_upload_allowed(base.id)
+                            and fixes < MAX_FIXES_PER_CHANNEL):
+                        try:
+                            path = thumbnail_for(channel, video)
+                            set_thumbnail(video["id"], path, attempts=2, client_secret_file=channel.client_secret_path,
+                                          token_file=channel.token_path)
+                            fixes += 1
+                            counts["restyled"] += 1
+                            _record(video["id"], base.id, video["title"], "fixed", f"restyled: {off[:200]}", fixed=True)
+                            messages.append(f"{label}: thumbnail was not in the channel's style, replaced before release")
+                        except Exception as exc:
+                            messages.append(f"{label}: restyle FAILED, not released: {str(exc)[:160]}")
+                            _record(video["id"], base.id, video["title"], "unknown", "held: restyle failed")
+                            continue
+                    try:
+                        note = _release_held(channel, video)
+                    except Exception as exc:
+                        note = f"release FAILED: {str(exc)[:140]}"
+                    if note:
+                        messages.append(f"{label}: {note}")
+                if state == "custom":
+                    fixed_at, _ = _previous(video["id"])
+                    off = "" if fixed_at else _own_card_off_style(channel, video["id"])
+                    if off and fix and thumbnail_upload_allowed(base.id) and fixes < MAX_FIXES_PER_CHANNEL:
+                        # A card from before the style (or a plain fallback): put the styled one on.
+                        try:
+                            path = thumbnail_for(channel, video)
+                            set_thumbnail(video["id"], path, attempts=2, client_secret_file=channel.client_secret_path,
+                                          token_file=channel.token_path)
+                            fixes += 1
+                            counts["restyled"] += 1
+                            _record(video["id"], base.id, video["title"], "fixed", f"restyled: {off[:200]}", fixed=True)
+                            messages.append(f"{label}: thumbnail was not in the channel's style, replaced")
+                            continue
+                        except Exception as exc:
+                            messages.append(f"{label}: restyle FAILED: {str(exc)[:160]}")
                 if state != "missing":
                     counts[state] += 1
                     _record(video["id"], base.id, video["title"], state,
@@ -310,7 +458,7 @@ def audit(days: int = 7, fix: bool = True, channel_id: str | None = None) -> lis
                 try:
                     path = thumbnail_for(channel, video)
                     set_thumbnail(video["id"], path, attempts=2, client_secret_file=channel.client_secret_path,
-                                  token_file=channel.token_path, channel_id=base.id)
+                                  token_file=channel.token_path)
                 except Exception as exc:
                     error = str(exc)
                     _record(video["id"], base.id, video["title"], "fix_failed", error[:300])
@@ -335,12 +483,7 @@ def audit(days: int = 7, fix: bool = True, channel_id: str | None = None) -> lis
             messages.append(
                 f"{tag} checked {len(videos)} video(s) from the last {days} days: "
                 f"{counts['custom']} with thumbnail, {counts['fixed']} fixed now, "
+                f"{counts['restyled']} put in the channel's style, "
                 f"{counts['missing'] - counts['fixed']} still missing, {counts['unknown']} not public yet"
             )
-    try:
-        from .thumbnail_memory import prune
-
-        prune()
-    except Exception as exc:
-        messages.append(f"thumbnail memory not pruned ({exc})")
     return messages

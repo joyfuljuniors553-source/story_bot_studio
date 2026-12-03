@@ -1,12 +1,12 @@
 """Telegram notifications to the owner's phone, with Approve / Reject buttons.
 
-Set TELEGRAM_BOT_TOKEN (from @BotFather) and TELEGRAM_CHAT_ID in .env (the
-dashboard's System tab does it: Save token, Connect & test, Send to GitHub).
+Set TELEGRAM_BOT_TOKEN (from @BotFather) and TELEGRAM_CHAT_ID in .env. Then:
 
-  - every upload, Video QA block or hold, and autopilot change is sent here
-  - a video held for review comes with Approve / Reject buttons; the daily
-    GitHub run reads the presses at its start (telegram_commands.py), so an
-    approved video uploads in that same run
+  - every upload, Video QA block or review, and autopilot change is sent here
+    (pipeline.py, autopilot.py; the dashboard sends its job results)
+  - a video waiting for review comes with Approve / Reject buttons; the daily
+    GitHub run reads the presses (telegram_commands.py) and acts on them, so a
+    decision takes effect on the next run
   - /status in the chat answers with today's numbers
 
 Only presses and commands from TELEGRAM_CHAT_ID are acted on.
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import urllib.parse
 import urllib.request
 
 from .config import settings
@@ -55,34 +56,33 @@ def notify(message: str, buttons: list[list[tuple[str, str]]] | None = None) -> 
 
 
 def video_event(channel_name: str, title: str, status: str, url: str | None = None,
-                qa: dict | None = None, video_id: int | None = None) -> None:
+                qa=None, qa_id: int | None = None) -> None:
     """One message per finished video: uploaded, held for review, or blocked."""
     if not is_configured():
         return
     lines = []
     if status in ("uploaded", "scheduled"):
         lines.append(f"✅ {channel_name}: uploaded" + (" (scheduled)" if status == "scheduled" else ""))
-    elif status in ("qa_review", "awaiting_approval"):
+    elif status == "awaiting_approval":
         lines.append(f"🟡 {channel_name}: waiting for your approval")
     elif status == "quality_failed":
-        lines.append(f"🚫 {channel_name}: blocked by Video QA (not published anywhere)")
+        lines.append(f"🚫 {channel_name}: blocked by Video QA (not published)")
     else:
         return
     lines.append(title)
     if url:
         lines.append(url)
-    issues = list((qa or {}).get("issues") or [])
-    if issues:
-        top = [i for i in issues if i.get("severity") in ("critical", "review")][:4] or issues[:2]
+    buttons = None
+    if qa is not None and qa.issues:
+        top = [i for i in qa.issues if i.severity in ("critical", "review")][:4] or qa.issues[:2]
         lines.append("")
         for issue in top:
-            where = f" (scene {issue['scene']})" if issue.get("scene") else ""
-            lines.append(f"• [{issue.get('severity')}]{where} {str(issue.get('message'))[:140]}")
-    buttons = None
-    if status == "qa_review" and video_id:
+            where = f" (scene {issue.scene})" if issue.scene else ""
+            lines.append(f"• [{issue.severity}]{where} {issue.message[:140]}")
+    if status == "awaiting_approval" and qa_id:
         if on_github():
-            buttons = [[("✅ Approve", f"qa:approve:{video_id}"), ("❌ Reject", f"qa:reject:{video_id}")]]
-            lines.append("\nApprove = it uploads on the next run.")
+            buttons = [[("✅ Approve", f"qa:approve:{qa_id}"), ("❌ Reject", f"qa:reject:{qa_id}")]]
+            lines.append("\nApprove = it uploads on the next run (within ~2 hours).")
         else:
-            lines.append(f"\nApprove on the dashboard: Video QA → video #{video_id}")
+            lines.append(f"\nApprove on the dashboard: Video QA → #{qa_id}")
     notify("\n".join(lines), buttons)

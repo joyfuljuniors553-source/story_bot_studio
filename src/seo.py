@@ -222,7 +222,55 @@ def _clean_publish_title(value: str) -> str:
     return text.strip(" .:-") or "Untitled Story"
 
 
+# What parents type into YouTube for each kind of kids lesson (the owner's
+# request, 2026-11-12). "| Fun Animals Lesson 15" told nobody anything, and
+# Alphabet / Basic Science titles were the ones that got views.
+_KIDS_SEARCH = (
+    ("animal", "Animal Sounds for Kids"),
+    ("colo", "Learn Colors for Toddlers"),
+    ("number", "Counting for Kids"),
+    ("count", "Counting for Kids"),
+    ("shape", "Learn Shapes for Kids"),
+    ("alphabet", "ABC Letters for Kids"),
+    ("letter", "ABC Letters for Kids"),
+    ("science", "Science for Kids"),
+    ("fruit", "Fruits for Kids"),
+    ("vegetable", "Vegetables for Kids"),
+    ("vehicle", "Vehicles for Kids"),
+    ("opposite", "Opposites for Kids"),
+)
+
+
+def _kids_search_phrase(category: str) -> str:
+    category = category.lower()
+    return next((phrase for word, phrase in _KIDS_SEARCH if word in category), "Learning Video for Kids")
+
+
+def _kids_written_title(lesson: Lesson) -> str:
+    """A written episode keeps its own title, plus what parents search for.
+
+    Its scene captions are not items to guess: joined into "Can You Name
+    Surprised Fox, Confused Fox, Happy Fox?" they made titles nobody searches.
+    """
+    title = re.split(r"\s*\|\s*", str(lesson.title or "").strip())[0].strip() or "Fun Learning"
+    phrase = _kids_search_phrase(lesson.category)
+    if phrase == "Learning Video for Kids":
+        phrase = "Story for Kids"
+    if "kids" in title.lower() or "toddler" in title.lower():
+        return title[:100]
+    return f"{title} | {phrase}"[:100]
+
+
 def _kids_short_title(lesson: Lesson, labels: list[str]) -> str:
+    from .genre_topics import load_custom_lessons
+
+    try:
+        from .channels import get_channel
+
+        if lesson.topic_key in load_custom_lessons(get_channel("kids")):
+            return _kids_written_title(lesson)
+    except Exception:
+        pass
     category = lesson.category.strip().lower()
     names = ", ".join(labels[:3]) or lesson.title
     if "animal" in category:
@@ -237,49 +285,49 @@ def _kids_short_title(lesson: Lesson, labels: list[str]) -> str:
         challenge = f"Can You Say {names}?"
     else:
         challenge = f"Can You Name {names}?"
-    return f"{challenge} | {lesson.title}"[:100]
+    # The bank's own title ("Fun Animals Lesson 15") becomes the search phrase;
+    # a title that already says something ("Alphabet Letters S-U") stays.
+    tail = lesson.title
+    if re.search(r"\b(?:lesson|part)\s*\d+\s*$", tail, re.I) or re.fullmatch(r"[A-Za-z ]+\d+", tail.strip()):
+        tail = _kids_search_phrase(category)
+    return f"{challenge} | {tail}"[:100]
 
 
-def chapter_lines(timings: list[dict] | None, max_chapters: int = 20) -> list[str]:
-    """YouTube chapters from the real scene starts written at render time.
-
-    The first chapter is 0:00; each later one sits exactly on a scene start, at
-    least 10 seconds after the previous chapter (more on a long video, so there
-    are at most `max_chapters`). YouTube ignores fewer than three chapters, so
-    then none are written. No timings: no chapters, never guessed ones.
-    """
-    rows = [row for row in (timings or []) if row.get("start") is not None]
-    if not rows:
+def real_chapters(lesson: Lesson, run_dir) -> list[str]:
+    """Chapters at the real scene times written by the render (scene_timings.json)."""
+    if not run_dir:
         return []
-    total = float(rows[-1].get("start") or 0) + float(rows[-1].get("duration") or 0)
-    gap = max(10.0, total / max_chapters)
-    lines: list[str] = []
-    last: int | None = None
-    for row in rows:
-        seconds = 0 if last is None else int(float(row["start"]))
-        if last is not None and seconds - last < gap:
-            continue
-        stamp = (f"{seconds // 3600}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}" if seconds >= 3600
-                 else f"{seconds // 60}:{seconds % 60:02d}")
-        label = " ".join(str(row.get("label") or f"Part {row.get('scene')}").split())[:60]
-        lines.append(f"{stamp} {label}")
-        last = seconds
-    return lines if len(lines) >= 3 else []
+    import json as _json
+    from pathlib import Path as _Path
+
+    try:
+        data = _json.loads((_Path(run_dir) / "scene_timings.json").read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    from .video_qa import chapters_from_timings
+
+    starts = data.get("starts") or []
+    if len(starts) < len(lesson.scenes):
+        return []
+    return chapters_from_timings(lesson, starts[: len(lesson.scenes)], sum(data.get("lengths") or []) or None)
 
 
-def build_metadata(lesson: Lesson, channel=None, content_type: str = "short",
-                   timings: list[dict] | None = None) -> dict[str, object]:
-    metadata = _build_metadata(lesson, channel, content_type, timings)
+_CHAPTERS: list[str] = []
+
+
+def build_metadata(lesson: Lesson, channel=None, content_type: str = "short", run_dir=None) -> dict[str, object]:
+    global _CHAPTERS
+    _CHAPTERS = real_chapters(lesson, run_dir) if content_type == "long" else []
+    metadata = _build_metadata(lesson, channel, content_type)
     from .language import channel_language
 
     metadata["language"] = channel_language(channel) if channel is not None else "en"
     return metadata
 
 
-def _build_metadata(lesson: Lesson, channel=None, content_type: str = "short",
-                    timings: list[dict] | None = None) -> dict[str, object]:
+def _build_metadata(lesson: Lesson, channel=None, content_type: str = "short") -> dict[str, object]:
     if content_type == "long":
-        return _long_metadata(lesson, channel, timings)
+        return _long_metadata(lesson, channel)
     # Non-kids genre channels get their own SEO; kids keeps the original output.
     if channel is not None and not getattr(channel, "builtin", False):
         return _genre_metadata(lesson, channel)
@@ -317,7 +365,7 @@ def _build_metadata(lesson: Lesson, channel=None, content_type: str = "short",
     return {"title": title[:TITLE_LIMIT], "description": description, "tags": tags}
 
 
-def _long_metadata(lesson: Lesson, channel=None, timings: list[dict] | None = None) -> dict[str, object]:
+def _long_metadata(lesson: Lesson, channel=None) -> dict[str, object]:
     genre = getattr(channel, "genre", "kids")
     if genre == "trending":
         return _news_metadata(lesson, channel, "long")
@@ -329,9 +377,10 @@ def _long_metadata(lesson: Lesson, channel=None, timings: list[dict] | None = No
     core = _with_urdu(channel, list(getattr(channel, "keywords", ()) or ()) or _GENRE_KEYWORDS.get(genre, [genre]))
     title = _seo_title(clean_title, f"| {suffix or genre.title() + ' Video'}", _title_keywords(channel, core))
 
-    # Chapters only from the real scene timings (fixed intervals pointed at
-    # the wrong moments of the video).
-    chapters = chapter_lines(timings)
+    # Real scene times only (build_metadata's run_dir). The old fixed 300/n
+    # second steps pointed chapters at the wrong scenes, so without timings
+    # there are no chapters at all.
+    chapters = list(_CHAPTERS)
     description = _assemble_description([
         lesson.intro or f"Enjoy this complete {genre} video: {clean_title}.",
         (STORY_MARKER, _story_body(lesson, skip_intro=True)),
@@ -357,7 +406,9 @@ def _news_metadata(lesson: Lesson, channel, content_type: str) -> dict[str, obje
     keywords = _keyword_phrases(lesson)
     core = _GENRE_KEYWORDS["trending"]
     subject = clean_title.lower()
-    title = _seo_title(clean_title, channel.seo_suffix, core[:2])
+    # A news channel with no seo_suffix (the kids/stories bot's World Trending,
+    # its owner's choice 2026-12-02) gets nothing tacked on either.
+    title = _seo_title(clean_title, channel.seo_suffix, core[:2] if channel.seo_suffix else [])
 
     description = _assemble_description([
         lesson.intro or f"What is happening with {subject}, and why it matters.",

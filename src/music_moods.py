@@ -10,6 +10,12 @@ to download on the GitHub runner.
 Your own tracks win over the synthesiser: drop .mp3/.wav/.m4a files into
 data/music/<channel id>/ or data/music/<mood>/ and one of them is used
 instead (picked per video, looped to the video's length).
+
+A channel can name its mood in channels.json ("music_mood": "ambient", "calm",
+"epic" ...): then that mood is always used, and the mood's tracks must be calm
+enough for it (MAX_BEAT). "ambient" (slow held chords, no pulse; the space and
+deep-sea documentaries of the studio bot) is only ever used when a channel
+names it.
 """
 from __future__ import annotations
 
@@ -36,17 +42,14 @@ MOOD_WORDS = {
                "discipline", "sport", "record", "athlete"),
     "news": ("news", "trending", "headline", "economy", "election", "market", "technology", "report"),
     "calm": ("cook", "recipe", "kitchen", "food", "travel", "nature", "health", "garden", "science",
-             "learn", "tutorial"),
-    # Slow, wide and a little uneasy: the sound of a space or deep-sea documentary.
-    "ambient": ("space", "universe", "galax", "cosmic", "cosmos", "nebula", "black hole", "quasar",
-                "planet", "ocean", "deep sea", "underwater", "abyss", "trench", "void"),
+             "space", "learn", "tutorial", "ocean", "deep sea", "underwater"),
 }
 GENRE_MOOD = {
     "kids": "kids", "crime": "tense", "mystery": "tense", "horror": "dark", "love": "warm",
     "motivation": "uplift", "trending": "news", "cooking": "calm",
     # The documentary channels: their tones say "awe-inspiring", which alone
     # pulled ocean and space videos to upbeat rock.
-    "deep ocean & unknown earth": "ambient", "space documentaries": "ambient",
+    "deep ocean & unknown earth": "calm", "space documentaries": "calm",
     "paleontology & history": "epic", "personal finance": "news", "celebrity": "warm",
 }
 
@@ -72,11 +75,12 @@ MOODS = {
     # tune, then the bass, then the drums coming in ("build" below).
     "rise":   {"root": 110.00, "bpm": 96,  "chords": [(0, _MINOR), (8, _MAJOR), (3, _MAJOR), (10, _MAJOR)],
                "pad": 0.45, "arp": 0.30, "bass": "pulse", "drum": "taiko", "lead": 0.16, "build": True},
-    # Held, airy chords with a slow swell and a few soft notes: no drums, no pulse.
-    "ambient": {"root": 98.00, "bpm": 58, "chords": [(0, (0, 3, 10)), (8, (0, 4, 11)), (5, (0, 3, 10)), (10, (0, 4, 7))],
-                "pad": 0.65, "arp": 0.05, "bass": "held", "drum": "", "lead": 0.07},
     "news":   {"root": 146.83, "bpm": 104, "chords": [(0, _MINOR), (5, _MAJOR), (0, _MINOR), (10, _MAJOR)],
                "pad": 0.40, "arp": 0.12, "bass": "pulse", "drum": "tick", "lead": 0.0},
+    # Held, airy chords with a slow swell and a few soft notes: no drums, no pulse.
+    # Never picked from words (it is not in MOOD_WORDS): only a channel's music_mood.
+    "ambient": {"root": 98.00, "bpm": 58, "chords": [(0, (0, 3, 10)), (8, (0, 4, 11)), (5, (0, 3, 10)), (10, (0, 4, 7))],
+                "pad": 0.65, "arp": 0.05, "bass": "held", "drum": "", "lead": 0.07},
 }
 
 
@@ -93,8 +97,8 @@ def mood_for(channel=None, lesson=None) -> str:
     genre = str(getattr(channel, "genre", "") or "kids").lower()
     if getattr(channel, "builtin", False) or genre == "kids":
         return "kids"
-    own = str(getattr(channel, "music_mood", "") or "").strip().lower()
-    if own in MOODS:
+    own = channel_mood(channel)
+    if own:
         return own
     if is_cinematic(channel):
         return "rise"
@@ -116,6 +120,12 @@ def mood_for(channel=None, lesson=None) -> str:
     return best if scores[best] > 0 else "calm"
 
 
+def channel_mood(channel) -> str:
+    """The mood the channel names in channels.json ("music_mood"), "" when none or unknown."""
+    own = str(getattr(channel, "music_mood", "") or "").strip().lower()
+    return own if own in MOODS else ""
+
+
 # Moods that sound close enough to stand in when a mood has few tracks of its own.
 _NEAR = {
     "calm": ("warm",), "warm": ("calm",), "epic": ("uplift",), "uplift": ("epic",),
@@ -123,10 +133,10 @@ _NEAR = {
     "ambient": ("calm", "dark"),
 }
 
-# The strongest beat a track may have to play under a mood (beat_strength:
-# 0 = no pulse, about 0.6 = a dance tune). The space channel's quiet "calm"
-# folder had one track, so it borrowed from "warm" and a quasar Short got
-# "Friendly Dance" (0.59). Moods not listed take any beat.
+# The strongest beat a track may have to play under a mood a channel names
+# (beat_strength: 0 = no pulse, about 0.6 = a dance tune). The space channel's
+# quiet "calm" folder had one track, so it borrowed from "warm" and a quasar
+# Short got "Friendly Dance" (0.59). Moods not listed take any beat.
 MAX_BEAT = {"ambient": 0.25, "calm": 0.30, "dark": 0.30, "warm": 0.45}
 _FEEL_FILE = MUSIC_DIR / ".beat_strength.json"
 
@@ -208,13 +218,14 @@ def own_track(channel, mood: str, seed_text: str) -> Path | None:
     # The channel's own folder is the owner's choice and is used as it is.
     tracks = _tracks(MUSIC_DIR / str(getattr(channel, "id", "") or "_"))
     if not tracks:
-        # Every other track, the mood's own included, must be calm enough for
-        # the mood; with none left the mood's music is synthesised instead.
-        tracks = [t for t in _tracks(MUSIC_DIR / mood) if fits_mood(t, mood)]
+        # A channel that names its mood (music_mood) gets only tracks calm
+        # enough for it; with none left the mood's music is synthesised instead.
+        keep = (lambda t: fits_mood(t, mood)) if channel_mood(channel) else (lambda t: True)
+        tracks = [t for t in _tracks(MUSIC_DIR / mood) if keep(t)]
         for near in _NEAR.get(mood, ()):
             if len(tracks) >= 3:
                 break
-            tracks += [t for t in _tracks(MUSIC_DIR / near) if fits_mood(t, mood)]
+            tracks += [t for t in _tracks(MUSIC_DIR / near) if keep(t)]
     return random.Random(seed_text).choice(tracks) if tracks else None
 
 

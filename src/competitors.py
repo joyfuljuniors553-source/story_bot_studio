@@ -36,7 +36,7 @@ _STOP = {"the", "a", "an", "of", "in", "on", "to", "and", "or", "is", "are", "wa
 # ------------------------------------------------------------------ storage
 
 def _conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute(
         """CREATE TABLE IF NOT EXISTS competitor_channels (
@@ -55,6 +55,12 @@ def _conn() -> sqlite3.Connection:
     for column in ("avatar TEXT", "subs INTEGER", "handle TEXT"):
         if column.split()[0] not in have:
             conn.execute(f"ALTER TABLE competitor_channels ADD COLUMN {column}")
+    # The start of the description and the tags: public, and what the
+    # Competitors tab's hook analysis reads (ai_studio.competitor_hooks).
+    have = {row[1] for row in conn.execute("PRAGMA table_info(competitor_videos)")}
+    for column in ("description TEXT", "tags TEXT"):
+        if column.split()[0] not in have:
+            conn.execute(f"ALTER TABLE competitor_videos ADD COLUMN {column}")
     return conn
 
 
@@ -178,14 +184,17 @@ def refresh(channel, force: bool = False) -> list[str]:
                     ratio = per_day / usual if usual else 0.0
                     conn.execute(
                         """INSERT INTO competitor_videos (channel, video_id, competitor_id, competitor_name, title,
-                               views, published_at, short, ratio, fetched_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               views, published_at, short, ratio, fetched_at, description, tags)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT(channel, video_id) DO UPDATE SET views=excluded.views,
-                               ratio=excluded.ratio, fetched_at=excluded.fetched_at, title=excluded.title""",
+                               ratio=excluded.ratio, fetched_at=excluded.fetched_at, title=excluded.title,
+                               description=excluded.description, tags=excluded.tags""",
                         (channel.id, video["id"], cid, name, video["snippet"]["title"], views,
                          published.isoformat(),
                          1 if _duration_seconds(video["contentDetails"].get("duration", "")) <= 180 else 0,
-                         round(ratio, 2) if age >= MIN_AGE else 0.0, now.isoformat()),
+                         round(ratio, 2) if age >= MIN_AGE else 0.0, now.isoformat(),
+                         str(video["snippet"].get("description") or "")[:600],
+                         ", ".join(video["snippet"].get("tags") or [])[:400]),
                     )
                 conn.execute(
                     """INSERT INTO competitor_channels (channel, url, competitor_id, name, uploads, error, fetched_at,
@@ -229,7 +238,7 @@ def too_similar(ours: str, theirs: str) -> bool:
 
 def _our_titles(channel) -> list[str]:
     titles = []
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         titles += [r[0] for r in conn.execute(
             "SELECT title FROM videos WHERE channel = ? ORDER BY id DESC LIMIT 300", (channel.id,))]
@@ -241,7 +250,15 @@ def _our_titles(channel) -> list[str]:
 
 
 def next_idea(channel, kind: str = "short") -> dict | None:
-    """The best unused competitor topic for our next video, reserved for it; None if there is none."""
+    """The best unused competitor topic for our next video, reserved for it; None if there is none.
+
+    The owner's line of next videos (topic_queue, from the dashboard) comes first."""
+    from . import topic_queue
+
+    queued = topic_queue.take(channel, kind)
+    if queued:
+        print(f"[topic-queue] {channel.id}: next {kind} from the line: {queued['title'][:70]}")
+        return topic_queue.as_idea(queued)
     if not getattr(channel, "competitors", ()):
         return None
     try:
@@ -251,7 +268,6 @@ def next_idea(channel, kind: str = "short") -> dict | None:
     since = (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)).isoformat()
     conn = _conn()
     try:
-        _free_stale(conn, channel.id)
         rows = conn.execute(
             """SELECT * FROM competitor_videos
                WHERE channel = ? AND used_at IS NULL AND ratio >= ? AND published_at >= ?
@@ -275,47 +291,12 @@ def next_idea(channel, kind: str = "short") -> dict | None:
         conn.close()
 
 
-LONG_PLACEHOLDER = "(long video, title set by the writer)"
-DID_NOT_FIT = "(subject did not fit this channel)"
-STALE_AFTER = timedelta(hours=6)
+def mark_written(channel_id: str, video_id: str, our_title: str, kind: str = "") -> None:
+    if video_id.startswith("queue:"):
+        from . import topic_queue
 
-
-def _free_stale(conn, channel_id: str) -> None:
-    """Give back ideas that were reserved but never became a video.
-
-    A run that dies after reserving (an AI outage, a cancelled job) left the
-    idea taken for good, and an outage used to be recorded as "did not fit",
-    which threw away a 50x idea for no reason. Reservations older than six
-    hours without a video, and the "did not fit" marks written before that
-    was fixed (5 Nov 2026, 17:15 UTC), are offered again.
-    """
-    stale = (datetime.now(timezone.utc) - STALE_AFTER).isoformat()
-    conn.execute(
-        """UPDATE competitor_videos SET used_at = NULL, our_title = NULL
-           WHERE channel = ? AND used_at IS NOT NULL
-             AND ((used_at < ? AND (our_title IS NULL OR our_title = ?))
-                  OR (our_title = ? AND used_at < '2026-11-05T17:15'))""",
-        (channel_id, stale, LONG_PLACEHOLDER, DID_NOT_FIT),
-    )
-    conn.commit()
-
-
-def release(channel_id: str, video_id: str | None = None, their_title: str | None = None) -> None:
-    """Put a reserved idea back when our script could not be written (not a verdict on it)."""
-    conn = _conn()
-    try:
-        if video_id:
-            conn.execute("UPDATE competitor_videos SET used_at = NULL, our_title = NULL "
-                         "WHERE channel = ? AND video_id = ?", (channel_id, video_id))
-        elif their_title:
-            conn.execute("UPDATE competitor_videos SET used_at = NULL, our_title = NULL "
-                         "WHERE channel = ? AND title = ?", (channel_id, their_title))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def mark_written(channel_id: str, video_id: str, our_title: str) -> None:
+        topic_queue.record_used(video_id.split(":", 1)[1], channel_id, kind, our_title)
+        return
     conn = _conn()
     try:
         conn.execute("UPDATE competitor_videos SET our_title = ? WHERE channel = ? AND video_id = ?",
@@ -325,19 +306,12 @@ def mark_written(channel_id: str, video_id: str, our_title: str) -> None:
         conn.close()
 
 
-def mark_written_for_title(channel_id: str, their_title: str, our_title: str) -> None:
-    """Record our title against their video when only their title is at hand (the long-video brief)."""
-    conn = _conn()
-    try:
-        conn.execute("UPDATE competitor_videos SET our_title = ? WHERE channel = ? AND title = ?",
-                     (our_title, channel_id, their_title))
-        conn.commit()
-    finally:
-        conn.close()
-
-
 def inspiration_brief(idea: dict) -> str:
     """The instruction added to the script prompt. Their title is the only thing passed on."""
+    if idea.get("queue"):
+        from .topic_queue import brief
+
+        return brief(idea["queue"])
     return (
         "\nTOPIC INSPIRATION (subject only, never copy): another channel in this niche has a video "
         f"titled \"{idea['title']}\" that is getting {idea['ratio']:.1f}x its usual views, so viewers "

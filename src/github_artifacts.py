@@ -4,7 +4,7 @@ A runner starts empty: the videos of an earlier run are gone, and only the
 database remembers them. A video that could not be uploaded when it was made
 (quota, a refused login) therefore had nothing left to upload on the next run
 and failed for ever with "Thumbnail missing". The daily workflow keeps every
-run's video.mp4 and thumbnail.jpg as an artifact for a week, so the retry
+run's video.mp4 and thumbnail.jpg as an artifact for two days, so the retry
 fetches them from there.
 
 Only works inside GitHub Actions (GITHUB_TOKEN and GITHUB_REPOSITORY set, and
@@ -20,10 +20,12 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-# metadata.json is what the Video QA gate checked and what is uploaded;
-# qa_report.json and scene_timings.json are its report and storyboard.
-KEPT_FILES = ("video.mp4", "thumbnail.jpg", "metadata.json", "qa_report.json", "scene_timings.json",
-              "subtitles.srt", "reedit_state.json")
+# Long videos are uploaded as video_with_end_screen.mp4; leaving that name out
+# meant a long video that had to wait was never kept, and was lost next run.
+# synthetic_media.txt: the AI news anchor is in the video (anchor_lipsync.py), so
+# a later upload of a kept video still declares it (policy_check.synthetic_decision).
+KEPT_FILES = ("video.mp4", "video_with_end_screen.mp4", "thumbnail.jpg", "scene_timings.json",
+              "synthetic_media.txt")
 
 
 class _DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):
@@ -56,81 +58,27 @@ def github(path: str) -> bytes:
         return response.read()
 
 
-_LISTING: list[dict] | None = None
-_BUNDLES: dict[int, dict[str, bytes]] = {}  # artifact id -> the kept files in it, read once per run
-# A run's artifact is saved when that run ends; a run lasts at most this long.
-_RUN_HOURS = 6
-
-
-def _artifacts() -> list[dict]:
-    global _LISTING
-    if _LISTING is None:
-        found: list[dict] = []
-        for page in range(1, 6):
-            batch = json.loads(github(f"actions/artifacts?per_page=100&page={page}")).get("artifacts", [])
-            found += batch
-            if len(batch) < 100:
-                break
-        _LISTING = [a for a in found if not a.get("expired") and str(a.get("name", "")).startswith("videos-")]
-    return _LISTING
-
-
-def _job_time(job_id: str):
-    from datetime import datetime, timezone
-
-    try:
-        return datetime.strptime(job_id[:15], "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
-
-
-def _candidates(job_id: str) -> list[dict]:
-    """The artifact(s) that can hold this job: saved after the job started and
-    within one run's length of it, the earliest first. Every artifact from the
-    newest backwards used to be downloaded whole, one after another, for each
-    video: fifteen held DimeHorizon Shorts kept the retry busy for 5.5 hours and
-    the day's runs were cancelled behind it."""
-    from datetime import datetime, timedelta
-
-    started = _job_time(job_id)
-    rows = []
-    for artifact in _artifacts():
-        try:
-            saved = datetime.fromisoformat(str(artifact["created_at"]).replace("Z", "+00:00"))
-        except (KeyError, ValueError):
-            continue
-        if started is None or started <= saved <= started + timedelta(hours=_RUN_HOURS):
-            rows.append((saved, artifact))
-    return [artifact for _, artifact in sorted(rows, key=lambda row: row[0])][:2]
-
-
-def _bundle(artifact: dict) -> dict[str, bytes]:
-    key = int(artifact["id"])
-    if key not in _BUNDLES:
-        files: dict[str, bytes] = {}
-        with zipfile.ZipFile(io.BytesIO(github(artifact["archive_download_url"]))) as bundle:
-            for name in bundle.namelist():
-                parts = Path(name).parts
-                if len(parts) >= 2 and parts[-1] in KEPT_FILES:
-                    files[f"{parts[-2]}/{parts[-1]}"] = bundle.read(name)
-        _BUNDLES[key] = files
-    return _BUNDLES[key]
-
-
 def restore_run_files(run_dir: Path) -> list[str]:
     """Put a run's kept video and thumbnail back into `run_dir`; returns what was restored."""
     if not available():
         return []
     job_id = run_dir.name
-    for artifact in _candidates(job_id):
-        files = _bundle(artifact)
-        restored = []
-        for name in KEPT_FILES:
-            data = files.get(f"{job_id}/{name}")
-            if data is not None:
-                run_dir.mkdir(parents=True, exist_ok=True)
-                (run_dir / name).write_bytes(data)
-                restored.append(name)
+    restored: list[str] = []
+    artifacts = json.loads(github("actions/artifacts?per_page=100")).get("artifacts", [])
+    for artifact in sorted(artifacts, key=lambda a: a["created_at"], reverse=True):
+        if artifact.get("expired") or not artifact["name"].startswith("videos-"):
+            continue
+        # A run's artifact holds only that run's videos, and a job id starts
+        # with its date, so artifacts made before the video cannot hold it.
+        if artifact["created_at"][:10].replace("-", "") < job_id[:8]:
+            break
+        with zipfile.ZipFile(io.BytesIO(github(artifact["archive_download_url"]))) as bundle:
+            for name in bundle.namelist():
+                parts = Path(name).parts
+                if len(parts) >= 2 and parts[-2] == job_id and parts[-1] in KEPT_FILES:
+                    run_dir.mkdir(parents=True, exist_ok=True)
+                    (run_dir / parts[-1]).write_bytes(bundle.read(name))
+                    restored.append(parts[-1])
         if restored:
-            return restored
-    return []
+            break
+    return restored

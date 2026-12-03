@@ -118,7 +118,7 @@ def _long_idea_prompt(channel: Channel, seed_title: str) -> str:
 def _topic_history(channel_id: str) -> dict[str, TopicHistory]:
     if not settings.db_path.exists():
         return {}
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         rows = conn.execute(
             """
@@ -142,7 +142,7 @@ def _topics_generated_today(channel_id: str) -> set[str]:
     if not settings.db_path.exists():
         return set()
     today = datetime.now().date()
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         rows = conn.execute("SELECT topic, created_at FROM videos WHERE channel = ? AND status NOT IN ('quality_failed', 'duplicate_blocked')", (channel_id,)).fetchall()
     except sqlite3.OperationalError:
@@ -164,7 +164,7 @@ def short_videos_generated_today_count(channel_id: str = "kids") -> int:
     if not settings.db_path.exists():
         return 0
     today = datetime.now().date()
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         rows = conn.execute(
             """SELECT created_at FROM videos
@@ -186,7 +186,7 @@ def hours_since_last_short(channel_id: str) -> float | None:
     """Hours since this channel's newest Short was made, or None if it has none."""
     if not settings.db_path.exists():
         return None
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         row = conn.execute(
             """SELECT MAX(created_at) FROM videos
@@ -210,7 +210,7 @@ def videos_generated_today_count(channel_id: str = "kids") -> int:
     if not settings.db_path.exists():
         return 0
     today = datetime.now().date()
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         rows = conn.execute("SELECT created_at FROM videos WHERE channel = ? AND status NOT IN ('quality_failed', 'duplicate_blocked')", (channel_id,)).fetchall()
     except sqlite3.OperationalError:
@@ -232,7 +232,7 @@ def _analytics_category_scores(channel: Channel, lessons: dict) -> dict[str, flo
     """Score categories from cached top-video views/retention; no live API call."""
     if not settings.db_path.exists():
         return {}
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         cached = conn.execute(
             "SELECT payload FROM analytics_cache WHERE channel = ?", (channel.id,)
@@ -337,10 +337,15 @@ def select_daily_topics(count: int = 2, channel: Channel | None = None) -> list[
 
     # Genre channels start with a small seed bank. Replenish it before selection
     # and never auto-publish a genre topic that already exists in video history.
-    # Subjects the channel already has (its database and its YouTube uploads):
-    # a script on one of them is not picked, however new its wording.
+    # avoid_covered_subjects: subjects the channel already has (its database
+    # and its YouTube uploads) are not picked, however new the script's wording
+    # (topic_similarity.py); also the same tests as the picking below, so a
+    # script too like one already made does not count as unused.
+    from .topic_similarity import enabled as avoids_covered
+
+    avoid = avoids_covered(channel)
     recent: list[str] = []
-    if not channel.builtin:
+    if avoid:
         from .topic_similarity import recent_titles
 
         try:
@@ -356,11 +361,8 @@ def select_daily_topics(count: int = 2, channel: Channel | None = None) -> list[
         return covered_by(lessons[key].get("title"), recent) is not None
 
     if not channel.builtin:
-        # The same tests the picking below makes: a script too like one
-        # already made counted as unused, so nothing new was written, then the
-        # picking dropped it and the day was "no fresh topic".
         made = [_lesson_signature(lessons[key]) for key in history
-                if key in lessons and not key.startswith("long_")]
+                if key in lessons and not key.startswith("long_")] if avoid else []
         unused = [
             key for key in lessons
             if not key.startswith("long_") and key not in history and key not in today_topics
@@ -400,8 +402,8 @@ def select_daily_topics(count: int = 2, channel: Channel | None = None) -> list[
         for key, raw in lessons.items()
         if key not in today_topics and not key.startswith("long_")
         and (channel.builtin or key not in history)
-        and not any(_too_similar_signature(_lesson_signature(raw), sig) for sig in used_signatures)
         and not repeats(key)
+        and not any(_too_similar_signature(_lesson_signature(raw), sig) for sig in used_signatures)
     ]
     from .trending import is_trending_channel
 
@@ -566,7 +568,7 @@ def long_videos_generated_today_count(channel_id: str) -> int:
     if not settings.db_path.exists():
         return 0
     today = datetime.now().date()
-    conn = sqlite3.connect(settings.db_path)
+    conn = sqlite3.connect(settings.db_path, timeout=30)
     try:
         rows = conn.execute(
             "SELECT created_at FROM videos WHERE channel = ? AND content_type = 'long' AND status NOT IN ('quality_failed', 'duplicate_blocked')",
@@ -607,7 +609,7 @@ def _automatic_long_idea(channel: Channel) -> str:
         print(f"[competitors] {channel.id}: no idea ({exc})")
         inspiration = None
     if inspiration:
-        competitors.mark_written(channel.id, inspiration["video_id"], competitors.LONG_PLACEHOLDER)
+        competitors.mark_written(channel.id, inspiration["video_id"], "(long video, title set by the writer)", "long")
         print(f"[competitors] {channel.id}: long video subject from '{inspiration['title'][:60]}' "
               f"({inspiration['ratio']:.1f}x)")
         return (f"Create a complete, original {channel.genre} documentary for {today_label}."
@@ -719,12 +721,15 @@ def run_daily_long_all(
     either way, so running a slot twice never makes a second one.
     """
     from .channels import load_channels
-    from .slots import channel_slot
+    from .slots import channel_slot, out_of_time, overdue_first
 
     slots = {slot} if isinstance(slot, int) else slot
     results: list[tuple[str, str]] = []
-    for channel in load_channels():
+    for channel in overdue_first(load_channels()):
         if slots is not None and channel_slot(channel) not in slots:
+            continue
+        if out_of_time():
+            results.append((channel.id, "LEFT for the next run (this run is already long)"))
             continue
         if not _can_publish(channel):
             results.append((channel.id, "SKIPPED not connected"))

@@ -95,3 +95,15 @@ data/unusable_subjects.json
 # Remotion packages (npm ci) and renders
 remotion/node_modules/
 remotion/out/
+# Added by scripts/sync_bots.py
+data/github_identity.json
+data/api_keys.json
+data/connected_bots.json
+data/telegram_offset.json
+data/map_reference/*.mp4
+# Runtime data is never committed (files already tracked, like data/brand, stay tracked)
+data/*
+!data/music/
+# Leftovers of a master-bot sync
+*_sync_backups/
+*.before_sync.bak

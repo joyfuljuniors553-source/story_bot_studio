@@ -15,6 +15,13 @@ Before a clip is kept, one frame of it is shown to Gemini with the narrated
 line ("does this picture show it?"), so a search hit that only shares a word
 is thrown out. When Gemini cannot answer (no key, daily quota) the check is
 skipped and the clip kept, so a video is never lost to the check.
+
+The clip guard (channels.json, all off by default): "clip_subject" tells the
+frame check what every clip must belong to, "clip_off_topic" lists settings a
+clip's title and tags may never name, "clip_check_required" refuses unchecked
+generic stock, "clip_fallback_queries" are last-resort NASA searches;
+"clip_memory_days" keeps a used clip out of the channel's other videos and
+"strict_clip_match" turns on the studio bot's stricter matching.
 """
 from __future__ import annotations
 
@@ -31,7 +38,7 @@ from pathlib import Path
 from .config import settings
 from .models import Scene
 
-_USER_AGENT = "StoryBotStudio/1.0 (https://joyfuljuniors553-source.github.io/story-bot-studio/)"
+_USER_AGENT = "StoryBotStudio/1.0"
 _USED_FILE = "clips_used.json"
 _CACHE: dict[tuple, list[dict]] = {}
 # NASA's library is mostly briefings and interviews; their titles say so.
@@ -39,34 +46,53 @@ _TALK_WORDS = {
     "briefing", "conference", "interview", "news", "update", "live", "talk", "panel", "webinar",
     "podcast", "lecture", "q&a", "remarks", "speech", "town", "hall", "meeting", "ceremony",
     "show", "episode", "minute", "chat", "explains", "discusses", "testimony", "hearing",
-    # Monthly series and how-to pieces: a presenter and a mix of unrelated shots.
+}
+# strict_clip_match: monthly series and how-to pieces, a presenter and a mix of
+# unrelated shots.
+_STRICT_TALK_WORDS = _TALK_WORDS | {
     "skywatching", "tips", "whats", "what", "highlights", "recap", "preview", "trailer",
 }
-_checks_off = False  # set once every Gemini key and model refuses (quota), for the rest of the run
+_checks_off = False  # set once Gemini refuses (quota), for the rest of the run
 _dead_pairs: set[tuple[str, str]] = set()  # (key, model) pairs that hit their quota this run
-# What the channel is about, set per clip search by stock_video.fetch_scene_clip:
-#   topic   - the channel's subject, so a frame from an unrelated setting fails
+# What the channel asks of its clips, set per clip search by
+# stock_video.fetch_scene_clip (set_context); the defaults are the old behaviour:
+#   topic   - the channel's subject (clip_subject), so a frame from an unrelated
+#             setting fails
 #   strict  - generic stock (Pexels, Pixabay, Coverr) is only kept after the
 #             frame check said yes; with the check unavailable it is refused
 #   loose   - the frame only has to show the channel's subject, not this line
-#             (the last-resort space/ocean footage of stock_video)
-_context: dict = {"topic": "", "strict": False, "loose": False, "banned": set(), "channel": ""}
-
-
+#             (the last-resort footage of clip_fallback_queries)
 #   banned  - words naming settings the channel never shows (clip_off_topic)
 #   channel - whose videos may not repeat a clip (remember_clip)
+#   memory  - days a used clip stays out of the channel's videos (0 = off)
+#   match   - strict_clip_match
+_DEFAULT_CONTEXT = {"topic": "", "strict": False, "loose": False, "banned": frozenset(),
+                    "channel": "", "memory": 0, "match": False}
+_context: dict = dict(_DEFAULT_CONTEXT)
+
+
 def set_context(topic: str = "", strict: bool = False, loose: bool = False,
-                banned: set[str] | None = None, channel: str = "") -> None:
-    _context.update(topic=" ".join(str(topic or "").split())[:200], strict=strict, loose=loose,
-                    banned=set(banned or ()), channel=str(channel or ""))
+                banned=None, channel: str = "", memory: int = 0, match: bool = False) -> None:
+    _context.update(topic=" ".join(str(topic or "").split())[:200], strict=bool(strict), loose=bool(loose),
+                    banned=frozenset(banned or ()), channel=str(channel or ""),
+                    memory=max(0, int(memory or 0)), match=bool(match))
+
+
+def guarded() -> bool:
+    """True when this search uses the clip guard or the stricter matching."""
+    return bool(_context["topic"] or _context["strict"] or _context["match"])
+
+
+def talk_words() -> set[str]:
+    return _STRICT_TALK_WORDS if _context["match"] else _TALK_WORDS
 
 
 # ------------------------------------------------------------ across videos
-# The clips used list lived in each video's own run folder, so the next video
+# The clips used list lives in each video's own run folder, so the next video
 # could open on the same footage: three Veylora Earth Shorts in a row began on
-# one geode clip. A clip a channel used is now kept from its videos for a month.
-CLIP_MEMORY_DAYS = 30
-_CHANNEL_CLIPS: dict[str, set[str]] = {}
+# one geode clip. With clip_memory_days a clip the channel used is kept from
+# its other videos for that many days.
+_CHANNEL_CLIPS: dict[tuple[str, int], set[str]] = {}
 
 
 def _clip_table(conn) -> None:
@@ -75,19 +101,20 @@ def _clip_table(conn) -> None:
         PRIMARY KEY (channel, clip))""")
 
 
-def channel_clips(channel_id: str | None = None) -> set[str]:
-    """Clips this channel used in the last CLIP_MEMORY_DAYS days ('pexels:123', 'nasa:...')."""
+def channel_clips(channel_id: str | None = None, days: int | None = None) -> set[str]:
+    """Clips this channel used in its memory window ('pexels:123', 'nasa:...'); empty when off."""
     import sqlite3
     from datetime import datetime, timedelta, timezone
 
     channel_id = str(channel_id if channel_id is not None else _context["channel"])
-    if not channel_id:
+    days = int(_context["memory"] if days is None else days)
+    if not channel_id or days <= 0:
         return set()
-    if channel_id not in _CHANNEL_CLIPS:
-        since = (datetime.now(timezone.utc) - timedelta(days=CLIP_MEMORY_DAYS)).isoformat()
+    if (channel_id, days) not in _CHANNEL_CLIPS:
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
         found: set[str] = set()
         try:
-            conn = sqlite3.connect(settings.db_path)
+            conn = sqlite3.connect(settings.db_path, timeout=30)
             try:
                 _clip_table(conn)
                 found = {row[0] for row in conn.execute(
@@ -96,21 +123,21 @@ def channel_clips(channel_id: str | None = None) -> set[str]:
                 conn.close()
         except Exception as exc:
             print(f"[clips] could not read the channel's used clips ({exc})")
-        _CHANNEL_CLIPS[channel_id] = found
-    return _CHANNEL_CLIPS[channel_id]
+        _CHANNEL_CLIPS[(channel_id, days)] = found
+    return _CHANNEL_CLIPS[(channel_id, days)]
 
 
 def remember_clip(key: str) -> None:
-    """Record a clip the channel just used, so its other videos leave it out."""
+    """Record a clip the channel just used, so its other videos leave it out (clip_memory_days)."""
     import sqlite3
     from datetime import datetime, timezone
 
     channel_id = _context["channel"]
-    if not channel_id or not key:
+    if not channel_id or not key or _context["memory"] <= 0:
         return
     channel_clips(channel_id).add(key)
     try:
-        conn = sqlite3.connect(settings.db_path)
+        conn = sqlite3.connect(settings.db_path, timeout=30)
         try:
             _clip_table(conn)
             conn.execute("INSERT OR REPLACE INTO used_clips (channel, clip, used_at) VALUES (?, ?, ?)",
@@ -164,7 +191,7 @@ def _run_used(run_dir: Path) -> set[str]:
 
 
 def _used(run_dir: Path) -> set[str]:
-    """Clips this video tried or used, and those the channel's other videos used."""
+    """Clips this video tried or used, and (clip_memory_days) the channel's other videos' ones."""
     return _run_used(run_dir) | channel_clips()
 
 
@@ -185,28 +212,28 @@ def _credit(run_dir: Path, output_path: Path, title: str, creator: str, licence:
 # ------------------------------------------------------------------ the check
 
 def _gemini_pairs() -> list[tuple[str, str]]:
-    """Every (key, model) to ask, in order: both keys, then the fallback models."""
-    keys = [k for k in (settings.gemini_api_key, getattr(settings, "gemini_api_key_2", "")) if k]
-    models = [settings.gemini_model, *[m.strip() for m in
-                                      (str(getattr(settings, "gemini_fallback_model", "") or "") + ","
-                                       + str(getattr(settings, "gemini_extra_models", "") or "")).split(",")
-                                      if m.strip()]]
-    pairs = [(key, model) for model in dict.fromkeys(models) for key in keys]
+    """Every (key, model) to ask in order (every key, then the fallback models),
+    leaving out the pairs that hit their quota this run."""
+    from .genre_topics import gemini_keys
+
+    models = [settings.gemini_model, *[m.strip() for m in str(settings.gemini_fallback_model or "").split(",")
+                                       if m.strip()]]
+    pairs = [(key, model) for model in dict.fromkeys(models) for key in gemini_keys()]
     return [pair for pair in pairs if pair not in _dead_pairs]
 
 
 def _ask_fits(parts: list[dict]) -> bool | None:
     """Gemini's yes/no on the frames, or None when no key or model will answer."""
     global _checks_off
+    from .genre_topics import gemini_request
+
     body = json.dumps({
         "contents": [{"parts": parts}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0},
     }).encode("utf-8")
     for key, model in _gemini_pairs():
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-        request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
+            with urllib.request.urlopen(gemini_request(model, key, body), timeout=60) as response:
                 payload = json.loads(response.read())
             text = payload["candidates"][0]["content"]["parts"][0]["text"]
             return bool(json.loads(text).get("fits", False))
@@ -231,12 +258,16 @@ def frame_matches(clip: Path, scene: Scene, no_people: bool = False, generic: bo
 
     `no_people` (a story about real people): any face fails, since a stranger
     on screen reads as the person named; their own photos come from
-    archive_images.py, where who they show is known.
+    archive_images.py, where who they show is known. Fails open: any trouble
+    asking (no key, quota, a bad frame) keeps the clip, except `generic`
+    stock (Pexels, Pixabay, Coverr) on a clip_check_required channel: there
+    an unchecked search hit put an operating room into a quasar Short, so the
+    scene shows its own picture instead.
 
-    When the check cannot run (no key, every quota spent, a bad frame) the clip
-    is kept, except `generic` stock (Pexels, Pixabay, Coverr) on a `strict`
-    channel: there an unchecked search hit put an operating room into a quasar
-    Short, so the scene shows its own picture instead."""
+    With the clip guard or strict_clip_match the question also names the
+    channel's subject and refuses another thing of the same kind, and every
+    Gemini key and model is asked before giving up."""
+    global _checks_off
     unchecked = not (_context["strict"] and generic)
     if _checks_off or not settings.gemini_api_key:
         if not unchecked:
@@ -258,31 +289,53 @@ def frame_matches(clip: Path, scene: Scene, no_people: bool = False, generic: bo
         line = " ".join(str(scene.line or scene.label or "").split())[:300]
         people = (" Any recognisable person or face in a frame does NOT fit: viewers would take a "
                   "stranger for the person in the story.") if no_people else ""
-        topic = _context["topic"]
-        channel = (f" The video is a documentary about {topic}: footage of an unrelated setting (a "
-                   "hospital or operating room, an office, a kitchen, a shop, a party) does NOT fit, "
-                   "even when it shares a word with the line.") if topic else ""
-        if _context["loose"] and topic:
-            question = (f"Does every frame plainly show {topic} (a fitting illustration is fine; people, "
-                        "text on screen, subtitles or a logo are not)?")
-        else:
-            question = ("Does every frame plainly show the thing or place the line is about (a fitting "
-                        "illustration is fine; something unrelated, a person talking to camera, text "
-                        "on screen, subtitles or a logo is not)? A different thing of the same kind does "
-                        "NOT fit: another planet, place, animal or person than the one named (the night "
-                        "sky over Mars for a line about a galaxy, the Sun for a line about another star).")
+        question = ("Does every frame plainly show the thing or place the line is about (a fitting "
+                    "illustration is fine; something unrelated, a person talking to camera, text "
+                    "on screen, subtitles or a logo is not)?")
+        subject = ""
+        if guarded():
+            topic = _context["topic"]
+            if topic:
+                subject = (f" The video is a documentary about {topic}: footage of an unrelated setting (a "
+                           "hospital or operating room, an office, a kitchen, a shop, a party) does NOT fit, "
+                           "even when it shares a word with the line.")
+            if _context["loose"] and topic:
+                question = (f"Does every frame plainly show {topic} (a fitting illustration is fine; people, "
+                            "text on screen, subtitles or a logo are not)?")
+            else:
+                question += (" A different thing of the same kind does NOT fit: another planet, place, "
+                             "animal or person than the one named (the night sky over Mars for a line "
+                             "about a galaxy, the Sun for a line about another star).")
         parts.append({"text": f"{'These frames are' if len(parts) > 1 else 'This frame is'} from a clip "
                               "shown while a narrator says:\n"
-                              f"\"{line}\"\n" + question + channel + people
+                              f"\"{line}\"\n" + question + subject + people
                               + " Return JSON only: {\"fits\": true or false}"})
-        fits = _ask_fits(parts)
-        if fits is None:
-            if not unchecked:
-                print("[clips] stock clip refused: the frame check could not run and this channel needs it")
-            return unchecked
+        if guarded():
+            fits = _ask_fits(parts)
+            if fits is None:
+                if not unchecked:
+                    print("[clips] stock clip refused: the frame check could not run and this channel needs it")
+                return unchecked
+        else:
+            from .genre_topics import gemini_request
+
+            body = json.dumps({
+                "contents": [{"parts": parts}],
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0},
+            }).encode("utf-8")
+            request = gemini_request(settings.gemini_model, settings.gemini_api_key, body)
+            with urllib.request.urlopen(request, timeout=60) as response:
+                payload = json.loads(response.read())
+            text = payload["candidates"][0]["content"]["parts"][0]["text"]
+            fits = bool(json.loads(text).get("fits", True))
         if not fits:
             print(f"[clips] frame does not fit '{line[:60]}'; trying another clip")
         return fits
+    except urllib.error.HTTPError as exc:
+        if exc.code in (429, 403):
+            print(f"[clips] frame check off for this run (Gemini {exc.code})")
+            _checks_off = True
+        return unchecked
     except Exception as exc:
         print(f"[clips] frame check skipped: {exc}")
         return unchecked
@@ -357,15 +410,22 @@ def nasa_clip(scene: Scene, output_path: Path, run_dir: Path, searches: list[tup
             data = (item.get("data") or [{}])[0]
             nasa_id = str(data.get("nasa_id") or "")
             title = str(data.get("title") or "")
-            title_words = _words(title)
-            words = title_words | _words(" ".join(data.get("keywords") or []))
-            if not nasa_id or f"nasa:{nasa_id}" in used or title_words & _TALK_WORDS or off_topic(words):
-                continue
-            # The title itself must name the thing: NASA's keyword lists are wide,
-            # and "Mars After Dark: What NASA Rovers Really See" (keywords: stars)
-            # played under a line about the Triangulum Galaxy.
-            if not (_names(title_words, must) if must else title_words & wanted):
-                continue
+            words = _words(f"{title} {' '.join(data.get('keywords') or [])}")
+            if _context["match"]:
+                # The title itself must name the thing: NASA's keyword lists are
+                # wide, and "Mars After Dark: What NASA Rovers Really See"
+                # (keywords: stars) played under a line about the Triangulum Galaxy.
+                title_words = _words(title)
+                if (not nasa_id or f"nasa:{nasa_id}" in used or title_words & talk_words()
+                        or off_topic(words)):
+                    continue
+                if not (_names(title_words, must) if must else title_words & wanted):
+                    continue
+            else:
+                if not nasa_id or f"nasa:{nasa_id}" in used or words & _TALK_WORDS or off_topic(words):
+                    continue
+                if not (_names(words, must) if must else words & wanted):
+                    continue
             try:
                 source = _nasa_file(item)
             except Exception:
@@ -380,10 +440,10 @@ def nasa_clip(scene: Scene, output_path: Path, run_dir: Path, searches: list[tup
                     raise RuntimeError("NASA: no clip fit the line")
                 continue
             _mark_used(run_dir, f"nasa:{nasa_id}")
-            remember_clip(f"nasa:{nasa_id}")
             _credit(run_dir, output_path, title, "NASA", "Public domain",
                     f"https://images.nasa.gov/details/{urllib.parse.quote(nasa_id)}")
             print(f"[clips] {output_path.stem}: NASA '{title[:60]}'")
+            remember_clip(f"nasa:{nasa_id}")
             return output_path
         errors.append(f"{query}: nothing fitting")
     raise RuntimeError("NASA: " + " | ".join(errors[-3:]) if errors else "NASA: no search phrase")
@@ -461,10 +521,10 @@ def pixabay_clip(scene: Scene, output_path: Path, run_dir: Path, searches: list[
                 if misses >= _MAX_MISSES:
                     raise RuntimeError("Pixabay: no clip fit the line")
                 continue
-            remember_clip(f"pixabay:{hit.get('id')}")
             _credit(run_dir, output_path, str(hit.get("tags") or "Video")[:60],
                     str(hit.get("user") or "Pixabay"), "Pixabay Content License", str(hit.get("pageURL") or ""))
             print(f"[clips] {output_path.stem}: Pixabay '{hit.get('tags')}'")
+            remember_clip(f"pixabay:{hit.get('id')}")
             return output_path
         errors.append(f"{query}: nothing fitting")
     raise RuntimeError("Pixabay: " + " | ".join(errors[-3:]) if errors else "Pixabay: no search phrase")
@@ -554,10 +614,10 @@ def smithsonian_clip(scene: Scene, output_path: Path, run_dir: Path, searches: l
             title = str(row.get("title") or "Specimen")
             record = str(((row.get("content") or {}).get("descriptiveNonRepeating") or {})
                          .get("record_link") or "")
-            remember_clip(f"si:{row.get('id')}")
             _credit(run_dir, output_path, title, "Smithsonian National Museum of Natural History", "CC0",
                     record)
             print(f"[clips] {output_path.stem}: Smithsonian '{title[:60]}'")
+            remember_clip(f"si:{row.get('id')}")
             return output_path
         errors.append(f"{query}: nothing fitting")
     raise RuntimeError("Smithsonian: " + " | ".join(errors[-3:]) if errors else "Smithsonian: no search phrase")
@@ -619,10 +679,10 @@ def coverr_clip(scene: Scene, output_path: Path, run_dir: Path, searches: list[t
                 if misses >= _MAX_MISSES:
                     raise RuntimeError("Coverr: no clip fit the line")
                 continue
-            remember_clip(f"coverr:{hit.get('id')}")
             _credit(run_dir, output_path, str(hit.get("title") or "Video"), "Coverr", "Coverr License",
                     f"https://coverr.co/videos/{hit.get('slug') or ''}")
             print(f"[clips] {output_path.stem}: Coverr '{hit.get('title')}'")
+            remember_clip(f"coverr:{hit.get('id')}")
             return output_path
     raise RuntimeError("Coverr: nothing fitting")
 
@@ -671,9 +731,9 @@ def nps_clip(scene: Scene, output_path: Path, run_dir: Path, searches: list[tupl
                 if misses >= _MAX_MISSES:
                     raise RuntimeError("NPS: no clip fit the line")
                 continue
-            remember_clip(f"nps:{video.get('id')}")
             _credit(run_dir, output_path, str(video.get("title") or "Park video"), "U.S. National Park Service",
                     "Public domain", str(video.get("permalinkUrl") or ""))
             print(f"[clips] {output_path.stem}: NPS '{video.get('title')}'")
+            remember_clip(f"nps:{video.get('id')}")
             return output_path
     raise RuntimeError("NPS: nothing fitting")

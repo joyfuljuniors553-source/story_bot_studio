@@ -109,6 +109,13 @@ def due_slots(now: datetime | None = None) -> set[int]:
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     minutes = now.hour * 60 + now.minute
     passed = {i for i, (h, m) in enumerate(SLOTS_UTC) if h * 60 + m <= minutes}
+    import os
+
+    if os.getenv("NIGHT_RUNS_BUILD_LAST_SLOT", "").strip().lower() in {"1", "on", "true", "yes"}             and minutes < 6 * 60 + 30:
+        # The kids/stories bot: the last slot (22:30) is the one most often
+        # lost, so the night runs until the 06:30-10:30 gap build it too (and
+        # count it as overdue). A channel with today's video is still skipped.
+        passed.add(len(SLOTS_UTC) - 1)
     # Before the day's first slot, a run is yesterday's last slot arriving late.
     return passed or {len(SLOTS_UTC) - 1}
 
@@ -116,13 +123,13 @@ def due_slots(now: datetime | None = None) -> set[int]:
 def missed_late_slot(channel, hours_since_last_short: float | None, now: datetime | None = None) -> bool:
     """True when this run should also build a channel whose late slot was lost.
 
-    A slow run (a long documentary rendering for hours) holds the queue, and
-    GitHub cancels the runs waiting behind it, so the 20:30 and 22:30 UTC
-    channels got no video that day: the next run is already a new UTC day and
-    only builds its own early slots. A run before the first daytime slot
-    therefore also builds a channel whose slot has not come yet today when its
-    last Short is more than 20 hours old. That channel then counts today's
-    video as made and skips its own evening slot, so it never gets two.
+    A slow run holds the queue and GitHub cancels the runs waiting behind it,
+    so the late UTC channels can get no video that day: the next run is
+    already a new UTC day and only builds its own early slots. A run before
+    the first daytime slot therefore also builds a channel whose slot has not
+    come yet today when its last Short is more than 20 hours old. That channel
+    then counts today's video as made and skips its own slot, so it never gets
+    two. Used only with CATCH_UP_LATE_SLOTS=on (cli daily-all --slot auto).
     """
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     minutes = now.hour * 60 + now.minute
@@ -135,12 +142,65 @@ def missed_late_slot(channel, hours_since_last_short: float | None, now: datetim
     return hours_since_last_short is None or hours_since_last_short > 20
 
 
+def _env_number(name: str) -> float:
+    import os
+
+    try:
+        return float(os.getenv(name, "") or 0)
+    except ValueError:
+        return 0.0
+
+
+def build_ahead() -> int:
+    """BUILD_AHEAD_SLOTS: how many of today's later slots an automatic run builds
+    too (the kids/stories bot: 9 = all the rest of the day; GitHub started only
+    one or two runs a day, and channels whose slot fell in a dropped run got no
+    video). Their videos still go out at their own release times. Unset = 0."""
+    return max(0, int(_env_number("BUILD_AHEAD_SLOTS")))
+
+
+def upcoming_slots(now: datetime | None = None, ahead: int | None = None) -> set[int]:
+    """The next `ahead` slots of today after the current one."""
+    ahead = build_ahead() if ahead is None else ahead
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    minutes = now.hour * 60 + now.minute
+    later = [i for i, (h, m) in enumerate(SLOTS_UTC) if h * 60 + m > minutes]
+    return set(later[:ahead])
+
+
+def overdue_first(channels: list, now: datetime | None = None) -> list:
+    """With BUILD_AHEAD_SLOTS: channels whose slot already passed first (they
+    are behind), then the rest in slot order. Without it: unchanged."""
+    if not build_ahead():
+        return list(channels)
+    due = due_slots(now)
+    return sorted(channels, key=lambda c: (channel_slot(c) not in due, channel_slot(c)))
+
+
+def out_of_time() -> bool:
+    """True once this job has run RUN_BUDGET_MINUTES (JOB_STARTED, set by the
+    workflow): no new channel is started, what is left goes to the next run.
+    RUN_BUDGET_MINUTES unset or 0 = no budget."""
+    import os
+    import time
+
+    budget = _env_number("RUN_BUDGET_MINUTES")
+    if budget <= 0:
+        return False
+    try:
+        started = float(os.environ["JOB_STARTED"])
+    except (KeyError, ValueError):
+        return False
+    return time.time() - started > budget * 60
+
+
 def wanted_slots(value: str | None) -> set[int] | None:
-    """--slot as given on the command line: 'all' -> None, 'auto' -> due_slots(), '2' -> {2}."""
+    """--slot as given on the command line: 'all' -> None, 'auto' -> due_slots()
+    (and with BUILD_AHEAD_SLOTS the next ones of today too), '2' -> {2}."""
     wanted = str(value or "all").strip().lower()
     if wanted == "all":
         return None
-    return due_slots() if wanted == "auto" else {int(wanted)}
+    return (due_slots() | upcoming_slots()) if wanted == "auto" else {int(wanted)}
 
 
 def describe(slots: set[int] | None) -> str:

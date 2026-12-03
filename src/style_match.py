@@ -50,30 +50,47 @@ def measure(path: str | Path) -> dict:
     # The bar is the biggest orange area in the headline part of the card.
     zone = np.zeros_like(orange)
     if tall:
-        zone[: int(h * 0.5), :] = 1
+        zone[: int(h * 0.65), :] = 1  # the bar sits inside the crop-safe middle
     else:
         zone[:, : int(w * 0.62)] = 1
-    count, _, stats, _ = cv2.connectedComponentsWithStats(orange * zone, connectivity=8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(orange * zone, connectivity=8)
     bar_h = bar_w = 0.0
+    bar_top = None
     off_edge = False
     if count > 1:
         biggest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-        bar_w = stats[biggest, cv2.CC_STAT_WIDTH] / w
-        bar_h = stats[biggest, cv2.CC_STAT_HEIGHT] / h
-        left = stats[biggest, cv2.CC_STAT_LEFT]
+        blob = labels == biggest
+        # Only the solid rows are the bar: orange lights in the picture behind
+        # can join the blob, but they never fill half a row like the bar does.
+        per_row = blob.sum(axis=1)
+        solid = np.where(per_row >= 0.5 * per_row.max())[0]
+        lefts = [int(np.argmax(blob[row])) for row in solid]
+        rights = [w - 1 - int(np.argmax(blob[row][::-1])) for row in solid]
+        left, right = int(np.median(lefts)), int(np.median(rights))
+        bar_w = (right - left + 1) / w
+        bar_h = len(solid) / h
+        bar_top = int(solid.min())
         # A bar cut by the card's edge looks like a mistake (the examples keep a margin).
-        right_cut = left + stats[biggest, cv2.CC_STAT_WIDTH] >= w
+        right_cut = right >= w - 1
         # A long card's bar may bleed off the left side (the examples do); never off the right.
         off_edge = (left <= 0 or right_cut) if tall else right_cut
     ivory = ((r > 205) & (g > 205) & (b > 195) & (abs(r - b) < 40)).astype(np.uint8)
     if tall:
-        area = ivory[int(h * 0.1): int(h * 0.3), :]
+        # Everything above the orange bar: logo and headline, wherever they sit.
+        # The picture below the bar (a white robot in an example) is not text.
+        top = bar_top if bar_top else int(h * 0.45)
+        area = ivory[:top, :]
+        area = area if area.size else ivory[: int(h * 0.45), :]
     else:
         area = ivory[int(h * 0.18): int(h * 0.5), : int(w * 0.5)]
     # Headline letters touching the side edges.
     edge_text = bool(ivory[int(h * 0.1): int(h * 0.3), :2].any() or ivory[int(h * 0.1): int(h * 0.3), -2:].any())         if tall else bool(ivory[int(h * 0.18): int(h * 0.5), :2].any())
+    # YouTube shows a Short's 9:16 thumbnail cropped to about 2:3 in its lists:
+    # roughly the top and bottom 13% are cut, so no logo or headline may sit there.
+    in_crop = bool(tall and ivory[: int(h * 0.12), :].mean() > 0.002)
     return {"tall": tall, "bar_h": round(float(bar_h), 3), "bar_w": round(float(bar_w), 3),
-            "headline": round(float(area.mean()), 3), "off_edge": bool(off_edge), "edge_text": edge_text}
+            "headline": round(float(area.sum()) / float(h * w), 4), "off_edge": bool(off_edge), "edge_text": edge_text,
+            "in_crop": in_crop}
 
 
 def reference(channel_id: str, tall: bool) -> dict | None:
@@ -109,10 +126,14 @@ def compare(path: str | Path, channel_id: str) -> dict:
         return {"ok": True, "score": None, "issues": [], "ratios": {},
                 "note": "no example of this shape to compare with"}
     ratios, issues = {}, []
+    devs = {}
     for key in ("bar_h", "bar_w", "headline"):
         ratio = card[key] / ref[key] if ref[key] else 1.0
         ratios[key] = round(ratio, 2)
-        if abs(ratio - 1) > TOLERANCE:
+        # A headline smaller or thinner than the examples is the real fault; a
+        # bigger one (two big lines instead of one) only fails when far off.
+        devs[key] = (ratio - 1) / 3 if key == "headline" and ratio > 1 else abs(ratio - 1)
+        if devs[key] > TOLERANCE:
             more = "bigger" if ratio > 1 else "smaller"
             issues.append(f"{_WORDS[key]} is {abs(ratio - 1):.0%} {more} than your examples")
     if card.get("off_edge"):
@@ -121,7 +142,10 @@ def compare(path: str | Path, channel_id: str) -> dict:
     if card.get("edge_text"):
         issues.append("headline letters touch the edge of the card")
         ratios["edge"] = 1
-    worst = max(abs(r - 1) for k, r in ratios.items() if k != "edge")
+    if card.get("in_crop"):
+        issues.append("logo or headline sits in the top strip YouTube cuts off Shorts thumbnails")
+        ratios["edge"] = 1
+    worst = max(devs.values())
     if "edge" in ratios:
         worst = max(worst, 0.3)
     score = max(0, round(100 * (1 - worst)))
@@ -129,3 +153,27 @@ def compare(path: str | Path, channel_id: str) -> dict:
         score = min(score, 30)  # a cut-off bar or headline is never acceptable, whatever the sizes
     return {"ok": not issues, "score": score, "issues": issues, "ratios": ratios,
             "examples": ref["count"]}
+
+
+# Channels whose thumbnails are drawn in a designed look of their own.
+DESIGNED_STYLES = {"future"}
+PASS_SCORE = 60
+
+
+def style_ok(path, channel) -> tuple[bool, str]:
+    """Is this card in the channel's own designed style? (True, '') when the
+    channel has no designed style or no examples to compare with."""
+    style = str(getattr(channel, "thumbnail_style", "") or "")
+    if style not in DESIGNED_STYLES:
+        return True, ""
+    try:
+        check = compare(path, str(getattr(channel, "id", "") or "_"))
+    except Exception as exc:
+        return False, f"style could not be measured ({exc})"
+    if check.get("score") is None:
+        return True, ""
+    edge = any("edge" in issue for issue in check["issues"])
+    if check["score"] < PASS_SCORE or edge:
+        return False, (f"not in the channel's {style} style (score {check['score']}: "
+                       f"{'; '.join(check['issues']) or 'different design'})")
+    return True, ""

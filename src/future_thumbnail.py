@@ -46,8 +46,8 @@ SPEC = {
         "sub_gap": 34, "sub_size": 31, "sub_weight": "Bold", "sub_upper": True, "sub_max_w": 470,
     },
     "short": {  # 1080 x 1920
-        "brand_y": 40, "brand_scale": 1.9,
-        "top_y": 230, "shear": 0.2,
+        "brand_y": 270, "brand_scale": 1.55,   # inside the 2:3 area YouTube shows
+        "top_y": 440, "shear": 0.2,
         "top_font": "archivo", "top_weight": "", "top_size": 240, "top_max_w": 920, "top_gap": 1.0,
         "big_font": "archivo", "big_size": 360, "big_max_w": 760,
         "bar_min_w": 940, "bar_slant": 50, "bar_pad": 70,
@@ -123,10 +123,16 @@ _STYLE = ("premium future-science editorial photograph, photorealistic, authenti
           "no cartoon, no fantasy spaceships, no distorted faces.")
 
 
-def render_visual(visual: str, out: Path, vertical: bool) -> Path | None:
-    """The photorealistic visual: Cloudflare FLUX, then Pollinations, else None."""
-    prompt = f"{visual}. {_STYLE}" + (" Vertical 9:16 composition, subject in the lower two thirds."
-                                      if vertical else " 16:9 composition, subject on the right half.")
+def render_visual(visual: str, out: Path, vertical: bool, style: str = _STYLE,
+                  placement: str = "", stock_fallback: str = "futuristic technology",
+                  stock: bool = True) -> Path | None:
+    """The photorealistic visual: Cloudflare FLUX, then Pollinations, else None.
+
+    `style` and `placement` let another designed look (mystery_thumbnail.py)
+    reuse the same image services with its own prompt."""
+    placement = placement or (" Vertical 9:16 composition, subject in the lower two thirds."
+                              if vertical else " 16:9 composition, subject on the right half.")
+    prompt = f"{visual}. {style}{placement}"
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
         from .thumbnails import cloudflare_thumbnail_ready
@@ -138,18 +144,18 @@ def render_visual(visual: str, out: Path, vertical: bool) -> Path | None:
     except Exception as exc:
         print(f"[future-thumb] Cloudflare visual failed: {exc}")
     try:
-        from .image_assets import pollinations_api_key
+        from .image_assets import pollinations_api_key, pollinations_key_spent, pollinations_model
 
-        key = pollinations_api_key()
-        base = "https://gen.pollinations.ai/image" if key else "https://image.pollinations.ai/prompt"
         w, h = (768, 1344) if vertical else (1280, 720)
         params = urllib.parse.urlencode({"width": w, "height": h, "seed": random.randint(0, 999999),
-                                         "model": "zimage" if key else "flux", "nologo": "true",
+                                         "model": pollinations_model(), "nologo": "true",
                                          "enhance": "true", "safe": "true"})
-        headers = {"User-Agent": "story-bot-studio"}
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-        for attempt in range(3):
+        for attempt in range(4):
+            key = pollinations_api_key()
+            base = "https://gen.pollinations.ai/image" if key else "https://image.pollinations.ai/prompt"
+            headers = {"User-Agent": "story-bot-studio"}
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
             try:
                 request = urllib.request.Request(f"{base}/{urllib.parse.quote(prompt)}?{params}", headers=headers)
                 with urllib.request.urlopen(request, timeout=120) as response:
@@ -159,8 +165,41 @@ def render_visual(visual: str, out: Path, vertical: bool) -> Path | None:
                     return out
             except Exception as exc:
                 print(f"[future-thumb] Pollinations visual try {attempt + 1} failed: {exc}")
+                pollinations_key_spent(exc)
     except Exception as exc:
         print(f"[future-thumb] Pollinations unavailable: {exc}")
+    # Last resort: a real stock photo of the subject (free Pexels key), so a card
+    # is never drawn without a picture when the AI image services are down.
+    try:
+        import json as _json
+
+        from .thumbnails import pexels_api_key
+
+        key = pexels_api_key() if stock else ""
+        if key:
+            words = [w for w in re.findall(r"[A-Za-z]+", visual.lower())
+                     if len(w) > 3 and w not in {"photorealistic", "realistic", "cinematic", "lighting", "future",
+                                                 "futuristic", "advanced", "technology", "scene", "with", "studio",
+                                                 "materials", "perspective", "strong", "detail"}][:3]
+            query = " ".join(words) or "future technology"
+            for attempt_query in (query, stock_fallback):
+                request = urllib.request.Request(
+                    "https://api.pexels.com/v1/search?" + urllib.parse.urlencode(
+                        {"query": attempt_query, "orientation": "portrait" if vertical else "landscape",
+                         "per_page": 5, "size": "large"}),
+                    headers={"Authorization": key, "User-Agent": "story-bot-studio"})
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    photos = _json.loads(response.read()).get("photos") or []
+                if photos:
+                    src = photos[random.randrange(len(photos))]["src"]
+                    url = src.get("portrait" if vertical else "landscape") or src.get("large2x") or src["original"]
+                    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "story-bot-studio"}),
+                                                timeout=60) as response:
+                        out.write_bytes(response.read())
+                    print(f"[future-thumb] AI images unavailable; Pexels photo for '{attempt_query}'")
+                    return out
+    except Exception as exc:
+        print(f"[future-thumb] Pexels visual failed: {exc}")
     return None
 
 
@@ -211,11 +250,17 @@ def _shadowed(canvas: Image.Image, xy, text: str, font, fill, shear: float = 0.0
 
 
 def _bar(canvas: Image.Image, x: int, y: int, text: str, font, slant: int = 26, pad: int = 26,
-         shear: float = 0.0, min_w: int = 0) -> int:
-    """The orange slanted bar with the big word in graphite; returns its height."""
+         shear: float = 0.0, min_w: int = 0, max_w: int = 0) -> int:
+    """The orange slanted bar with the big word in graphite; returns its height.
+
+    `pad` sets the bar's height around the word; the side padding stays modest
+    so a taller bar never pushes past `max_w`."""
     tb = font.getbbox(text)
     tw, th = tb[2] - tb[0], tb[3] - tb[1]
-    w, h = max(tw + pad * 2 + slant + int(th * shear), min_w), th + pad * 1.3
+    hpad = min(pad, 44)
+    w, h = max(tw + hpad * 2 + slant + int(th * shear), min_w), th + pad * 1.3
+    if max_w:
+        w = min(w, max_w)
     layer = Image.new("RGBA", (int(w + 40), int(h + 40)), (0, 0, 0, 0))
     glow = Image.new("RGBA", layer.size, (0, 0, 0, 0))
     poly = [(20 + slant, 20), (20 + w, 20), (20 + w - slant, 20 + h), (20, 20 + h)]
@@ -261,14 +306,14 @@ def _rich(canvas: Image.Image, x: int, y: int, text: str, font, center_w: int | 
         cx += _text_w(font, word)
 
 
-def _monogram(size: int, letter: str = "C") -> Image.Image:
-    """The name's first letter, white, inside a tilted orange orbit (stand-in for the logo file)."""
+def _monogram(size: int) -> Image.Image:
+    """A white C inside a tilted orange orbit (stand-in for the logo file)."""
     s = size * 3
     img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     c = _font("grotesk", int(s * 0.95), "Bold")
-    b = c.getbbox(letter)
-    d.text(((s - (b[2] - b[0])) / 2 - b[0], (s - (b[3] - b[1])) / 2 - b[1]), letter, font=c, fill=IVORY + (255,))
+    b = c.getbbox("C")
+    d.text(((s - (b[2] - b[0])) / 2 - b[0], (s - (b[3] - b[1])) / 2 - b[1]), "C", font=c, fill=IVORY + (255,))
     ring = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     ImageDraw.Draw(ring).ellipse((s * 0.02, s * 0.36, s * 0.98, s * 0.66), outline=ORANGE + (255,), width=int(s * 0.06))
     ring = ring.rotate(18, resample=Image.BICUBIC)
@@ -291,13 +336,11 @@ def _brand(canvas: Image.Image, channel, x: int, y: int, scale: float, center_w:
         lx = x + (center_w - logo.width) // 2 if center_w else x
         canvas.alpha_composite(logo, (lx, y))
         return
-    mark = _monogram(int(62 * scale), (name[:1] or "C"))
+    mark = _monogram(int(62 * scale))
     title = _font("grotesk", int(34 * scale), "Bold")
     tag = _font("mono", int(12.5 * scale))
-    # The line under the name is the channel's own ("tagline" in channels.json);
-    # without one the name stands alone.
-    tagline = str(getattr(channel, "tagline", "") or "").upper()
-    text_w = max(_text_w(title, name + "™"), _text_w(tag, tagline) if tagline else 0)
+    tagline = "EXPLORING TOMORROW, THROUGH SCIENCE."
+    text_w = max(_text_w(title, name + "™"), _text_w(tag, tagline))
     total = mark.width + int(18 * scale) + text_w
     bx = x + (center_w - total) // 2 if center_w else x
     canvas.alpha_composite(mark, (bx, y))
@@ -308,10 +351,9 @@ def _brand(canvas: Image.Image, channel, x: int, y: int, scale: float, center_w:
     d.text((tx, y + int(4 * scale)), name, font=title, fill=IVORY + (255,))
     d.text((tx + _text_w(title, name) + 3, y + int(2 * scale)), "™", font=_font("grotesk", int(13 * scale), "Bold"),
            fill=IVORY + (255,))
-    if tagline:
-        d.text((tx + 2, y + int(44 * scale)), tagline, font=tag, fill=ICE + (230,))
-        d.line([(tx + 2, y + int(64 * scale)), (tx + _text_w(tag, tagline), y + int(64 * scale))],
-               fill=ORANGE + (255,), width=max(2, int(2 * scale)))
+    d.text((tx + 2, y + int(44 * scale)), tagline, font=tag, fill=ICE + (230,))
+    d.line([(tx + 2, y + int(64 * scale)), (tx + _text_w(tag, tagline), y + int(64 * scale))],
+           fill=ORANGE + (255,), width=max(2, int(2 * scale)))
 
 
 def _labels_panel(canvas: Image.Image, labels: list[str], right: int, top: int, scale: float) -> None:
@@ -395,7 +437,7 @@ def compose_long(plan: dict, visual: Path | None, out: Path, channel, spec: dict
 def compose_short(plan: dict, visual: Path | None, out: Path, channel, spec: dict | None = None) -> Path:
     W, H = 1080, 1920
     canvas = Image.new("RGBA", (W, H), GRAPHITE + (255,))
-    art_top = 760
+    art_top = 940
     if visual and Path(visual).is_file():
         art = _cover(Image.open(visual).convert("RGB"), W, H - art_top + 260, 0.5).convert("RGBA")
         mask = Image.new("L", art.size, 255)
@@ -412,21 +454,35 @@ def compose_short(plan: dict, visual: Path | None, out: Path, channel, spec: dic
     _brand(canvas, channel, 0, s["brand_y"], s["brand_scale"], center_w=W)
     y = s["top_y"]
     if plan["top"]:
+        lines = [plan["top"]]
         top = _fit(s["top_font"], s["top_weight"], plan["top"], s["top_max_w"], s["top_size"], 90)
-        tx = (W - _text_w(top, plan["top"])) // 2
-        _shadowed(canvas, (tx, y), plan["top"], top, IVORY + (255,), shear=s["shear"], blur=8)
-        y += int(top.size * s["top_gap"])
-    big = _fit(s["big_font"], "", plan["big"], s["big_max_w"], s["big_size"], 120)
+        words = plan["top"].split()
+        if len(words) >= 2 and top.size < s["top_size"] * 0.8:
+            # A long line shrinks the letters; two lines keep them big like the examples.
+            cut = min(range(1, len(words)), key=lambda i: abs(len(" ".join(words[:i])) - len(" ".join(words[i:]))))
+            lines = [" ".join(words[:cut]), " ".join(words[cut:])]
+            longest = max(lines, key=lambda line: _text_w(_font(s["top_font"], 100, s["top_weight"]), line))
+            top = _fit(s["top_font"], s["top_weight"], longest, s["top_max_w"], int(s["top_size"] * 0.9), 90)
+        for line in lines:
+            tx = (W - _text_w(top, line)) // 2
+            _shadowed(canvas, (tx, y), line, top, IVORY + (255,), shear=s["shear"], blur=8)
+            y += int(top.size * (s["top_gap"] if len(lines) == 1 else 0.98))
+    # The bar always stays inside the card, 40 px from each side.
+    room = W - 80
+    hpad = min(s["bar_pad"], 44)
+    big = _fit(s["big_font"], "", plan["big"], min(s["big_max_w"], room - hpad * 2 - s["bar_slant"] - 60),
+               s["big_size"], 120)
     tb = big.getbbox(plan["big"])
-    bar_w = max((tb[2] - tb[0]) + s["bar_pad"] * 2 + s["bar_slant"] + int((tb[3] - tb[1]) * s["shear"]), s["bar_min_w"])
+    bar_w = min(max((tb[2] - tb[0]) + hpad * 2 + s["bar_slant"] + int((tb[3] - tb[1]) * s["shear"]),
+                    s["bar_min_w"]), room)
     _bar(canvas, (W - bar_w) // 2, y, plan["big"], big, slant=s["bar_slant"], pad=s["bar_pad"],
-         shear=s["shear"], min_w=s["bar_min_w"])
+         shear=s["shear"], min_w=bar_w, max_w=room)
     floor = Image.new("RGBA", (W, 220), (0, 0, 0, 0))
     fd = ImageDraw.Draw(floor)
     for y in range(220):
         fd.line([(0, y), (W, y)], fill=GRAPHITE + (int(220 * (y / 220) ** 1.4),))
     canvas.alpha_composite(floor, (0, H - 220))
-    _annotation(canvas, 60, H - 70, "FIG. 01 — CONCEPTUAL RECONSTRUCTION", 1.5)
+    # (No annotation at the bottom: that strip is cut off in YouTube's Shorts lists.)
     ImageDraw.Draw(canvas).line([(0, H - 6), (W, H - 6)], fill=ORANGE + (255,), width=6)
     return _save(canvas, out)
 
@@ -451,6 +507,31 @@ def _save(canvas: Image.Image, out: Path) -> Path:
     return out
 
 
+_FILLER = {"could", "would", "will", "can", "what", "how", "why", "when", "is", "are", "does", "do", "the",
+           "a", "an", "of", "in", "by", "to", "for", "and", "our", "we", "really", "ever", "be",
+           "look", "like", "get", "make", "become", "need"}
+
+
+def fallback_plan(title: str, vertical: bool = False) -> dict:
+    """A headline taken straight from the title, for when no AI writer answers."""
+    clean = re.sub(r"\s*[|:–—-]\s.*$", "", title).strip()
+    question = clean.endswith("?")
+    words = re.findall(r"[A-Za-z0-9.']+", clean)
+    year = next((w for w in words if re.fullmatch(r"(19|20|21)\d\d", w)), "")
+    keep = [w for w in words if w.lower() not in _FILLER and w != year]
+    if year:
+        big = year + ("?" if question else "")
+        top = " ".join(keep[:2 if vertical else 3])
+    else:
+        limit = 6 if vertical else 10
+        pick = next((w for w in reversed(keep) if len(w) <= limit), keep[-1][:limit] if keep else "FUTURE")
+        big = pick + ("?" if question else "")
+        top = " ".join(w for w in keep if w != pick)[:24].rsplit(" ", 1)[0] if len(keep) > 1 else ""
+    return {"top": top.upper()[:28], "big": big.upper()[:12],
+            "sub": "A science-based look at *what comes next*", "labels": [],
+            "visual": f"{clean}, photorealistic future technology scene"}
+
+
 def compose_for_lesson(lesson, out: Path, channel, content_type: str = "long",
                        plan: dict | None = None, visual: Path | None = None) -> Path:
     """The whole card for one video: plan, visual, layout."""
@@ -458,13 +539,49 @@ def compose_for_lesson(lesson, out: Path, channel, content_type: str = "long",
     if plan is None:
         from .brand import style_text
 
-        plan = plan_for(lesson.title, style_text(str(getattr(channel, "id", "") or "_")), vertical)
+        try:
+            plan = plan_for(lesson.title, style_text(str(getattr(channel, "id", "") or "_")), vertical)
+        except Exception as exc:
+            # The AI writers can all be down at once (it happened: Gemini 503,
+            # Groq 403). The card keeps the channel's look anyway.
+            print(f"[future-thumb] headline writer unavailable ({str(exc)[:120]}); headline from the title")
+            plan = fallback_plan(lesson.title, vertical)
     if visual is None:
         visual = render_visual(plan["visual"], out.with_name("thumbnail_visual.jpg"), vertical)
     if visual is None:
-        print("[future-thumb] no visual could be made; the card is drawn on the blueprint alone")
+        from .thumbnail_check import ThumbnailNotReady
+
+        raise ThumbnailNotReady("no picture could be made (the image services are out of quota or down); the video waits and its thumbnail is made again on a later run")
     compose = compose_short if vertical else compose_long
-    return _compose_checked(compose, plan, visual, out, channel, "short" if vertical else "long")
+    kind = "short" if vertical else "long"
+    _compose_checked(compose, plan, visual, out, channel, kind)
+    # An AI headline can stay off-style after every size correction (a video
+    # waited 5 days on that); the headline taken from the title usually fits, so
+    # try it on the same picture and keep whichever card scores better.
+    import json
+    import shutil
+
+    style_file = out.with_suffix(".style.json")
+    try:
+        first = json.loads(style_file.read_text(encoding="utf-8"))
+    except Exception:
+        first = {}
+    simple = fallback_plan(lesson.title, vertical)
+    if first.get("ok") is False and {plan.get("top"), plan.get("big")} != {simple["top"], simple["big"]}:
+        print("[future-thumb] AI headline is off-style; trying the headline from the title")
+        alt = out.with_name(out.stem + "_title" + out.suffix)
+        _compose_checked(compose, simple, visual, alt, channel, kind)
+        alt_style = alt.with_suffix(".style.json")
+        try:
+            second = json.loads(alt_style.read_text(encoding="utf-8"))
+        except Exception:
+            second = {}
+        if second.get("ok") or (second.get("score") or 0) > (first.get("score") or 0):
+            shutil.copyfile(alt, out)
+            shutil.copyfile(alt_style, style_file)
+        alt.unlink(missing_ok=True)
+        alt_style.unlink(missing_ok=True)
+    return out
 
 
 def _compose_checked(compose, plan, visual, out: Path, channel, kind: str) -> Path:

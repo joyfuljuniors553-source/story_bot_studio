@@ -25,6 +25,9 @@ STYLE_NAMES = {
     "earth": "Prehistory / Earth",
     "ocean": "Ocean giants / expedition dossier",
     "money": "Personal finance",
+    "mystery": "Historical mystery (documentary poster)",
+    "doodle": "Doodle cartoon question (animal curiosities)",
+    "map": "History map (satellite map, headline, year stamp)",
 }
 
 
@@ -154,40 +157,111 @@ def youtube_identity(channel, max_age_hours: float = 12) -> dict:
 # ------------------------------------------------------------------ samples
 
 SAMPLE_TITLES = {"long": "What Will Life Look Like in 2050?", "short": "Could Robots Run Entire Cities?"}
-# A sample card should look like a real video of the channel, so each genre
-# gets titles from its own subject (first match on the genre text wins).
-GENRE_SAMPLE_TITLES = {
-    "celebrity": {"long": "The Untold Life of Audrey Hepburn", "short": "The Untold Life of Elvis Presley"},
-    "space": {"long": "Black Holes: Gates of Time?", "short": "What If a Magnetar Hit Earth?"},
-    "paleontology": {"long": "The Last Days of the Woolly Mammoth", "short": "How Big Was Megalodon?"},
-    "finance": {"long": "Save Your First $10,000", "short": "Stop Wasting Money"},
-    "ocean": {"long": "The Giant Squid of the Deep", "short": "What Lives in the Mariana Trench?"},
-    "future": SAMPLE_TITLES,
+# Sample titles that suit a style; any other style uses SAMPLE_TITLES.
+STYLE_SAMPLE_TITLES = {
+    "mystery": {"long": "The Lost City of Egypt Nobody Can Find",
+                "short": "What Happened to the Roanoke Colony?"},
+    "doodle": {"long": "Do Animals Know When It's Their Birthday?",
+               "short": "Do Fish Ever Sleep?"},
 }
-
-
-def sample_titles(channel) -> dict:
-    genre = str(getattr(channel, "genre", "") or "").lower()
-    return next((t for key, t in GENRE_SAMPLE_TITLES.items() if key in genre), SAMPLE_TITLES)
 
 
 def make_samples(channel) -> list[str]:
     """Draw one long and one Short card with today's style, for the dashboard."""
     from .models import Lesson, Scene
     from .thumbnail_check import check_thumbnail
-    from .pipeline import channel_thumbnail
+    from .thumbnails import create_thumbnail
 
     folder = brand_dir(channel.id) / "samples"
     folder.mkdir(exist_ok=True)
     notes = []
-    for kind, title in sample_titles(channel).items():
+    titles = STYLE_SAMPLE_TITLES.get(str(getattr(channel, "thumbnail_style", "") or ""), SAMPLE_TITLES)
+    if str(getattr(channel, "thumbnail_style", "") or "") == "map":
+        # Map cards are drawn on a frame of a map video (map_thumbnail.py).
+        from .map_thumbnail import compose
+
+        frame = settings.root / "data" / "map_reference" / "sample_frame.jpg"
+        for kind in ("long", "short"):
+            path = compose("Why Portugal Never Became Part of Spain (1640)", frame,
+                           folder / f"{kind}.jpg", vertical=kind == "short", channel_id=channel.id)
+            notes.append(f"{kind}: map sample -> {check_thumbnail(path).summary}")
+        return notes
+    for kind, title in titles.items():
         lesson = Lesson(topic_key=f"sample_{kind}", title=title, category=str(channel.genre).title(),
-                        intro="", outro="", scenes=[Scene(label=title[:30], line=title, image="",
-                                                          image_prompt=title)])
-        # A true-story channel's card needs a real person: the name after "Life of".
-        subject = title.split("Life of", 1)[1].strip() if "Life of" in title else None
-        path = channel_thumbnail(lesson, channel, folder / f"{kind}.jpg", None, kind, subject=subject)
+                        intro="", outro="", scenes=[Scene(label=title[:30], line=title, image="")])
+        path = create_thumbnail(lesson, None, folder / f"{kind}.jpg", channel, kind)
         notes.append(f"{kind}: {title} -> {check_thumbnail(path).summary}")
-    for leftover in list(folder.glob("thumbnail_*")) + list(folder.glob("*.txt")):
+    for leftover in folder.glob("thumbnail_*"):
         leftover.unlink(missing_ok=True)
     return notes
+
+
+# ---- the kids/stories bot's layouts (history_poster_thumbnail.py and the
+# other boolean thumbnail flags) use these; MASTER's own cards do not.
+
+# Words in the style notes -> the part of the card that colour paints.
+_ROLES = (
+    ("bg", ("navy", "midnight")),
+    ("bg2", ("steel", "teal", "slate blue")),
+    ("title", ("gold",)),
+    ("accent", ("crimson", "red")),
+    ("text", ("ivory", "cream")),
+)
+
+
+def role_palette(channel_id: str, defaults: dict | None = None) -> dict:
+    """The colours named in the channel's style notes by role, e.g. '#0B1729 Navy' -> bg.
+
+    The first colour whose name has a role word wins (navy/midnight =
+    background, steel/teal = second background, gold = title, crimson/red =
+    ribbon, ivory/cream = lettering). Missing roles keep the defaults. Values
+    are ffmpeg colours ("0x0b1729").
+    """
+    found = dict(defaults or {})
+    taken = set()
+    for hex_code, name in re.findall(r"#([0-9A-Fa-f]{6})\s*[-:]?\s*([A-Za-z][A-Za-z ]{1,30})", style_text(channel_id)):
+        name = name.strip().lower()
+        for role, words in _ROLES:
+            if role not in taken and any(word in name for word in words):
+                found[role] = "0x" + hex_code.lower()
+                taken.add(role)
+                break
+    return found
+
+
+def logo_path(channel_id: str) -> Path | None:
+    return logo(channel_id)
+
+
+def stamp_logo(image_path, channel) -> None:
+    """Draw the channel's logo on a finished thumbnail (when it has one): top
+    left, or on a Short centred under its badge. Only the kids/stories bot's
+    layouts call this (thumbnails.compose_thumbnail). Never fails the thumbnail.
+    """
+    if channel is None:
+        return
+    found = logo(channel.id)
+    if found is None:
+        return
+    import subprocess
+
+    image_path = Path(image_path)
+    try:
+        from .short_thumbnail import MARGIN
+        from .thumbnails import SAFE_MARGIN
+
+        probe = subprocess.run(
+            [settings.ffmpeg_bin, "-i", str(image_path)], capture_output=True, text=True).stderr
+        size = re.search(r"(\d{3,5})x(\d{3,5})", probe)
+        tall = bool(size) and int(size.group(2)) > int(size.group(1))
+        height, x, y = (100, "(W-w)/2", MARGIN + 125) if tall else (84, 30, SAFE_MARGIN)
+        out = image_path.with_name(image_path.stem + ".logo" + image_path.suffix)
+        subprocess.run(
+            [settings.ffmpeg_bin, "-y", "-i", str(image_path), "-i", str(found), "-filter_complex",
+             f"[1]scale=-1:{height}[l];[0][l]overlay={x}:{y}",
+             "-frames:v", "1", "-update", "1", "-q:v", "2", str(out)],
+            check=True, capture_output=True, text=True,
+        )
+        out.replace(image_path)
+    except Exception as exc:
+        print(f"[thumbnail] logo skipped ({exc})")

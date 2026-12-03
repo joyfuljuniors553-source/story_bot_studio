@@ -33,6 +33,8 @@ from .models import Lesson
 
 
 THUMB_WIDTH, THUMB_HEIGHT = 1280, 720
+# Empty space the kids/stories bot's layouts keep at the edges (its logo sits there).
+SAFE_MARGIN = 36
 # Text may not run edge to edge or YouTube's duration badge / progress bar
 # covers it. This is the usable width for the title.
 SAFE_TEXT_WIDTH = 1130
@@ -61,8 +63,9 @@ _WIDTH_SAFETY = 1.06
 
 import contextvars
 
-# Thumbnail Studio's optional direction ("make it darker, ask a question"), read by
-# every card's planning prompt while a Studio design runs.
+# An optional designer's direction ("make it darker, ask a question"), read by
+# the designed cards' planning prompts (cinematic/cosmic/earth_poster) while
+# a redesign runs. Empty = the prompts are unchanged.
 DESIGN_DIRECTION: contextvars.ContextVar[str] = contextvars.ContextVar("design_direction", default="")
 
 
@@ -298,6 +301,10 @@ def _is_crime_lesson(lesson: Lesson, channel=None) -> bool:
 
 def build_thumbnail_prompt(lesson: Lesson, channel=None, content_type: str = "short") -> str:
     """A 16:9 prompt about THIS video's topic, with room left for the title."""
+    if getattr(channel, "sleep_thumbnail", False):
+        from .sleep_thumbnail import art_prompt
+
+        return art_prompt(lesson)
     genre = str(getattr(channel, "genre", "kids") or "kids").lower()
     style = _GENRE_ART_STYLE.get(genre, _GENRE_ART_STYLE["kids"])
     subject = _thumbnail_subject(lesson, channel)
@@ -357,9 +364,9 @@ def generate_openai_thumbnail(lesson: Lesson, output_path: Path, channel=None,
 
 def cloudflare_thumbnail_ready() -> bool:
     """Cloudflare Workers AI (free daily allowance) has both its keys."""
-    from .image_assets import cloudflare_account_id, cloudflare_api_token
+    from .image_assets import cloudflare_account_id, cloudflare_api_token, cloudflare_off
 
-    return bool(cloudflare_account_id() and cloudflare_api_token())
+    return bool(cloudflare_account_id() and cloudflare_api_token()) and not cloudflare_off()
 
 
 def generate_cloudflare_thumbnail(lesson: Lesson, output_path: Path, channel=None,
@@ -380,16 +387,13 @@ def generate_cloudflare_thumbnail(lesson: Lesson, output_path: Path, channel=Non
 
 def generate_pollinations_thumbnail(lesson: Lesson, output_path: Path, channel=None,
                                     content_type: str = "short", attempts: int = 3) -> Path:
-    from .image_assets import pollinations_api_key
+    from .image_assets import pollinations_api_key, pollinations_model
 
     from .image_assets import _POLLINATIONS_SEMAPHORE
 
+    from .image_assets import pollinations_key_spent
+
     prompt = urllib.parse.quote(build_thumbnail_prompt(lesson, channel, content_type))
-    key = pollinations_api_key()
-    base_url = "https://gen.pollinations.ai/image" if key else "https://image.pollinations.ai/prompt"
-    headers = {"User-Agent": "KidsLearningBot/1.0"}
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
 
     # Keep the largest (most detailed) result across attempts rather than
     # throwing away a thin-but-usable image and ending with nothing.
@@ -403,11 +407,16 @@ def generate_pollinations_thumbnail(lesson: Lesson, output_path: Path, channel=N
             "width": "1280",
             "height": "720",
             "seed": str(random.randint(0, 1_000_000)),
-            "model": "zimage" if key else "flux",
+            "model": pollinations_model(),
             "enhance": "true",
             "nologo": "true",
             "safe": "true",
         })
+        key = pollinations_api_key()
+        base_url = "https://gen.pollinations.ai/image" if key else "https://image.pollinations.ai/prompt"
+        headers = {"User-Agent": "KidsLearningBot/1.0"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
         request = urllib.request.Request(f"{base_url}/{prompt}?{params}", headers=headers)
         try:
             # Serialize with the scene-image generator so the two do not
@@ -418,6 +427,7 @@ def generate_pollinations_thumbnail(lesson: Lesson, output_path: Path, channel=N
                     content_type = response.headers.get("Content-Type", "")
         except (urllib.error.URLError, OSError) as exc:
             last_error = str(exc)
+            pollinations_key_spent(exc)
             continue
         if "image" not in content_type or len(data) < MIN_USABLE_THUMBNAIL_BYTES:
             last_error = f"unusable response ({content_type}, {len(data)} bytes)"
@@ -743,6 +753,9 @@ def _thumbnail_provider_order(channel=None) -> list[str]:
     # first; the real-world channels keep Pexels photos first.
     if genre == "kids":
         return [*lead, "openai", "cloudflare", "pollinations", "pexels"]
+    # A sleep-story channel's thumbnail is a painted scene, not a stock photo.
+    if getattr(channel, "sleep_thumbnail", False):
+        return [*lead, "cloudflare", "openai", "pollinations", "pexels"]
     return [*lead, "pexels", "cloudflare", "openai", "pollinations"]
 
 
@@ -874,9 +887,104 @@ def _title_layers(lines: list[str], font_size: int, style: dict, font_arg: str,
     return layers
 
 
+def kids_bot_style(channel) -> str | None:
+    """The kids/stories bot's layout this channel is switched to, or None.
+
+    Boolean flags in channels.json (story_thumbnail, crime_thumbnail,
+    motivation_thumbnail, trend_thumbnail, ain_thumbnail, sleep_thumbnail),
+    deliberately not thumbnail_style: that one makes a channel a topic channel
+    elsewhere (verified_facts, pipeline). None = this bot's own cards.
+    """
+    if channel is None:
+        return None
+    from .short_thumbnail import style_of
+
+    return style_of(channel)
+
+
+def _kids_bot_layout(lesson: Lesson, art_path: Path | None, output_path: Path,
+                     channel, content_type: str) -> Path | None:
+    """The kids/stories bot's layouts in its own order; None when all failed."""
+    if content_type == "short":
+        # Shorts show an upright card: a 16:9 one lost its sides (short_thumbnail.py).
+        try:
+            from .short_thumbnail import compose_short_thumbnail
+
+            return compose_short_thumbnail(lesson, art_path, output_path, channel)
+        except Exception as exc:
+            print(f"[thumbnail] upright Shorts layout failed, using the wide one: {exc}")
+    if getattr(channel, "ain_thumbnail", False):
+        try:
+            from .ain_thumbnail import compose_ain_thumbnail
+
+            return compose_ain_thumbnail(lesson, art_path, output_path, channel, content_type)
+        except Exception as exc:
+            print(f"[thumbnail] Ain layout failed: {exc}")
+        if getattr(channel, "news_thumbnail", False):
+            return None  # the framed news layout follows (compose_thumbnail)
+    for flag, module, function in (
+            ("sleep_thumbnail", "sleep_thumbnail", "compose_sleep_thumbnail"),
+            ("story_thumbnail", "history_poster_thumbnail", "compose_story_thumbnail"),
+            ("trend_thumbnail", "trend_thumbnail", "compose_trend_thumbnail"),
+            ("crime_thumbnail", "crime_thumbnail", "compose_crime_thumbnail"),
+            ("motivation_thumbnail", "motivation_thumbnail", "compose_motivation_thumbnail")):
+        if not getattr(channel, flag, False):
+            continue
+        import importlib
+
+        compose = getattr(importlib.import_module(f".{module}", __package__), function)
+        try:
+            return compose(lesson, art_path, output_path, channel, content_type)
+        except Exception as exc:
+            print(f"[thumbnail] {flag} layout failed: {exc}")
+        if flag == "crime_thumbnail":
+            # The owner wants this layout every time: once more without the
+            # photo or art, on one of the no-people backdrops.
+            try:
+                from .crime_thumbnail import backdrop
+
+                (output_path.parent / "article_photo.jpg").unlink(missing_ok=True)
+                return compose(lesson, backdrop(output_path.parent.name), output_path, channel, content_type)
+            except Exception as exc:
+                print(f"[thumbnail] crime layout failed again, using the plain one: {exc}")
+    return None
+
+
 def compose_thumbnail(lesson: Lesson, art_path: Path | None, output_path: Path,
-                      channel=None, content_type: str = "short", headline: str | None = None) -> Path:
-    """Burn the headline + channel badge onto the artwork at 1280x720."""
+                      channel=None, content_type: str = "short") -> Path:
+    """Burn the headline + channel badge onto the artwork at 1280x720.
+
+    A channel with one of the kids/stories bot's layouts gets that layout and
+    then its logo (brand.stamp_logo); every other channel is unchanged.
+    """
+    if kids_bot_style(channel):
+        made = _kids_bot_layout(lesson, art_path, output_path, channel, content_type)
+        if made is None:
+            made = _plain_thumbnail(lesson, art_path, output_path, channel, content_type)
+        try:
+            from .brand import stamp_logo
+
+            stamp_logo(made, channel)
+        except Exception as exc:
+            print(f"[thumbnail] logo skipped ({exc})")
+        return made
+    made = _plain_thumbnail(lesson, art_path, output_path, channel, content_type)
+    import os
+
+    if os.getenv("THUMBNAIL_LOGO", "").strip().lower() == "all":
+        # THUMBNAIL_LOGO=all (the kids/stories bot): the logo on the plain cards too.
+        try:
+            from .brand import stamp_logo
+
+            stamp_logo(made, channel)
+        except Exception as exc:
+            print(f"[thumbnail] logo skipped ({exc})")
+    return made
+
+
+def _plain_thumbnail(lesson: Lesson, art_path: Path | None, output_path: Path,
+                     channel=None, content_type: str = "short") -> Path:
+    """This bot's own card: the framed news layout, or the headline + badge."""
     if getattr(channel, "news_thumbnail", False):
         try:
             from .news_thumbnail import compose_news_thumbnail
@@ -892,14 +1000,7 @@ def compose_thumbnail(lesson: Lesson, art_path: Path | None, output_path: Path,
     is_genre = channel is not None and not getattr(channel, "builtin", False)
     badge_text = (channel.name.upper() if is_genre else "KIDS LEARNING")[:22]
 
-    headline = headline or thumbnail_headline(lesson, channel, content_type)
-    try:
-        import json as _json
-
-        output_path.with_name("plain_plan.json").write_text(_json.dumps(
-            {"headline": headline, "art": str(art_path or "")}), encoding="utf-8")
-    except Exception:
-        pass
+    headline = thumbnail_headline(lesson, channel, content_type)
     lines, font_size = fit_headline(headline)
     # Arial's drawn line box is taller than the nominal font size; ffmpeg's own
     # multi-line spacing is unpredictable, so each line gets its own drawtext at
@@ -957,12 +1058,50 @@ def compose_thumbnail(lesson: Lesson, art_path: Path | None, output_path: Path,
     return output_path
 
 
+def _map_card(lesson: Lesson, output_path: Path, channel, content_type: str) -> Path:
+    """The map channel's card, built from a frame of the video itself.
+
+    Never the generic AI-picture card: on 2 Dec 2026 a repair job without the
+    run's files made one for an Atlas Novera Short (a man in a beret over a
+    map story). With no frame of this video at hand it raises, and the caller
+    keeps whatever thumbnail is already there.
+    """
+    import shutil as _shutil
+
+    from .map_thumbnail import compose, for_lesson
+
+    run = Path(output_path).parent
+    vertical = content_type == "short"
+    if (run / "story.json").is_file() and (run / "props.json").is_file():
+        made = for_lesson(lesson, run, content_type, channel)
+        if made is not None:
+            if Path(made).resolve() != Path(output_path).resolve():
+                _shutil.copy2(made, output_path)
+            return Path(output_path)
+    video = run / "video.mp4"
+    if video.is_file():
+        frame = run / "thumb_frame_from_video.jpg"
+        probe = subprocess.run([_ffmpeg().replace("ffmpeg", "ffprobe"), "-v", "error", "-show_entries",
+                                "format=duration", "-of", "csv=p=0", str(video)],
+                               capture_output=True, text=True)
+        try:
+            at = float(probe.stdout.strip()) * 0.66
+        except ValueError:
+            at = 20.0
+        subprocess.run([_ffmpeg(), "-y", "-ss", f"{at:.2f}", "-i", str(video), "-frames:v", "1",
+                        "-q:v", "2", str(frame)], check=True, capture_output=True, text=True)
+        return compose(lesson.title, frame, Path(output_path), vertical=vertical,
+                       channel_id=str(getattr(channel, "id", "") or ""))
+    raise RuntimeError("map channel: no frame of this video to build its map thumbnail from; "
+                       "the current thumbnail is kept")
+
+
 def create_thumbnail(lesson: Lesson, image_path: Path | None, output_path: Path,
                      channel=None, content_type: str = "short") -> Path:
     """Public entry point used by the pipeline.
 
     Tries topic-specific AI artwork first and falls back to the rendered scene
-    image, Raises ThumbnailNotReady when no picture at all could be made.
+    image, then to a plain card. Never raises for an artwork problem.
     """
     # A picture you dropped in yourself always wins over any generator.
     manual = manual_thumbnail_for(lesson)
@@ -983,13 +1122,21 @@ def create_thumbnail(lesson: Lesson, image_path: Path | None, output_path: Path,
         return compose_thumbnail(lesson, manual_path, output_path, channel, content_type)
 
     # A channel with a designed look of its own (future_thumbnail.py).
-    if str(getattr(channel, "thumbnail_style", "") or "") == "future":
+    designed = str(getattr(channel, "thumbnail_style", "") or "")
+    if designed == "map":
+        return _map_card(lesson, output_path, channel, content_type)
+    if designed in ("future", "mystery", "doodle"):
         try:
-            from .future_thumbnail import compose_for_lesson
+            if designed == "future":
+                from .future_thumbnail import compose_for_lesson
+            elif designed == "doodle":
+                from .doodle_thumbnail import compose_for_lesson
+            else:
+                from .mystery_thumbnail import compose_for_lesson
 
             return compose_for_lesson(lesson, output_path, channel, content_type)
         except Exception as exc:
-            print(f"[thumbnail] future style failed, using the plain card: {exc}")
+            print(f"[thumbnail] {designed} style failed, using the plain card: {exc}")
 
     art_path: Path | None = None
     try:
@@ -999,18 +1146,26 @@ def create_thumbnail(lesson: Lesson, image_path: Path | None, output_path: Path,
     except Exception as exc:  # provider bug must not kill a finished video
         print(f"[thumbnail] artwork step skipped: {exc}")
 
-    # Only a real picture makes a card. A gradient or plain-colour card used to
-    # go up when the image services were down; now the video waits instead and
-    # its thumbnail is made again on a later run (thumbnail_check.ensure_ready).
-    sources: list[Path] = [
-        Path(path) for path in (art_path, image_path)
+    offline_path: Path | None = None
+    if art_path is None and not (image_path and Path(image_path).exists()):
+        # Both providers down and no scene image: a generated gradient backdrop
+        # still reads far better than a flat color card.
+        try:
+            from .visuals import create_emergency_scene_image
+
+            offline_path = create_emergency_scene_image(
+                lesson.scenes[0], output_path.with_name("thumbnail_backdrop.jpg"),
+                channel, landscape=True,
+            )
+        except Exception as exc:
+            print(f"[thumbnail] offline backdrop skipped: {exc}")
+
+    # None is the last resort (a plain color card) — never the first thing tried.
+    sources: list[Path | None] = [
+        path for path in (art_path, image_path, offline_path)
         if path and Path(path).exists()
     ]
-    if not sources:
-        from .thumbnail_check import ThumbnailNotReady
-
-        raise ThumbnailNotReady("no picture could be made (the image services are out of quota or down); "
-                                "the video waits and its thumbnail is made again on a later run")
+    sources.append(None)
     for source in sources:
         try:
             return compose_thumbnail(lesson, source, output_path, channel, content_type)

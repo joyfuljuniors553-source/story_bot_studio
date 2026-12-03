@@ -5,6 +5,7 @@ import html
 import importlib.util
 import json
 import math
+import os
 import random
 import re
 import subprocess
@@ -29,6 +30,7 @@ MIN_GOOD_IMAGE_BYTES = 130_000
 _PROVIDER_PAUSED_UNTIL: dict[str, float] = {}
 _POLLINATIONS_SEMAPHORE = threading.Semaphore(1)
 _POLLINATIONS_MIN_BYTES = 30_000
+_POLLINATIONS_RETRY_SECONDS = 6
 
 
 def _provider_available(name: str) -> bool:
@@ -64,8 +66,23 @@ def pollinations_image_ready() -> bool:
     return settings.enable_pollinations_images
 
 
+_POLLINATIONS_KEY_SPENT = False
+
+
+def pollinations_key_spent(exc=None) -> bool:
+    """Remember for this run that the key's budget is gone (HTTP 402): every later
+    Pollinations call then uses the free keyless endpoint instead."""
+    global _POLLINATIONS_KEY_SPENT
+    if getattr(exc, "code", None) == 402 and not _POLLINATIONS_KEY_SPENT:
+        _POLLINATIONS_KEY_SPENT = True
+        print("[pollinations] the key's budget is used up (HTTP 402); using the free keyless endpoint")
+    return _POLLINATIONS_KEY_SPENT
+
+
 def pollinations_api_key() -> str:
     """Read an optional free Pollinations key without requiring an app restart."""
+    if _POLLINATIONS_KEY_SPENT:
+        return ""
     env_key = getattr(settings, "pollinations_api_key", "")
     if env_key:
         return env_key.strip()
@@ -74,6 +91,14 @@ def pollinations_api_key() -> str:
         return key_file.read_text(encoding="utf-8").strip()
     except OSError:
         return ""
+
+
+def pollinations_model() -> str:
+    """The Pollinations image model. "zimage" became paid (HTTP 402) in Nov 2026;
+    "flux" stays free, with or without a key. POLLINATIONS_MODEL overrides it."""
+    import os
+
+    return (os.getenv("POLLINATIONS_MODEL") or "flux").strip()
 
 
 def pollinations_key_configured() -> bool:
@@ -121,8 +146,15 @@ def cloudflare_api_token() -> str:
     )
 
 
+def cloudflare_off() -> bool:
+    """CLOUDFLARE_OFF=1 keeps a process (the autopilot and Guardian steps on
+    GitHub) off Cloudflare's free 10,000-a-day allowance, so it is left for the
+    videos: Pondermals' cartoon scenes cannot be made without it."""
+    return os.getenv("CLOUDFLARE_OFF", "").strip().lower() in ("1", "true", "yes")
+
+
 def cloudflare_image_ready() -> bool:
-    return bool(cloudflare_account_id() and cloudflare_api_token())
+    return bool(cloudflare_account_id() and cloudflare_api_token()) and not cloudflare_off()
 
 
 def save_cloudflare_credentials(account_id: str, api_token: str) -> None:
@@ -1118,15 +1150,15 @@ def _generate_pollinations_scene_image(scene: Scene, output_path: Path, channel=
     # stuck forever behind its provider marker.
     best_data: bytes | None = None
     last_error = "no attempts"
-    key = pollinations_api_key()
     for i in range(max(1, attempts)):
+        key = pollinations_api_key()
         seed = (base_seed + i * 97) % 1_000_000
         params = urllib.parse.urlencode(
             {
                 "width": "1920" if landscape else "1080",
                 "height": "1080" if landscape else "1920",
                 "seed": str(seed),
-                "model": "zimage" if key else "flux",
+                "model": pollinations_model(),
                 "enhance": "true",
                 "nologo": "true",
                 "safe": "true",
@@ -1144,6 +1176,8 @@ def _generate_pollinations_scene_image(scene: Scene, output_path: Path, channel=
                 content_type = response.headers.get("Content-Type", "")
         except urllib.error.HTTPError as exc:
             last_error = f"HTTP {exc.code}"
+            if pollinations_key_spent(exc) and key:
+                continue  # the next try goes keyless
             if exc.code in (429, 503) and i + 1 < max(1, attempts):
                 retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
                 try:
@@ -1275,16 +1309,11 @@ def generate_fresh_image(
     output_path: Path,
     channel=None,
     landscape: bool = False,
-    allow_stock: bool = True,
 ) -> Path:
-    """Generate a unique real image; paid OpenAI is the first fallback after free AI.
-
-    allow_stock=False: generated art only (a Video QA re-edit of a scene whose
-    stock footage did not match its narration).
-    """
+    """Generate a unique real image; paid OpenAI is the first fallback after free AI."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     errors: list[str] = []
-    stock_allowed = allow_stock and _stock_fallback_allowed(scene, channel)
+    stock_allowed = _stock_fallback_allowed(scene, channel)
     if image_api_ready() and _provider_available("openai"):
         try:
             return generate_openai_scene_image(scene, output_path, channel, landscape=landscape)
@@ -1301,14 +1330,22 @@ def generate_fresh_image(
             errors.append(f"Cloudflare: {exc}")
             _pause_provider("cloudflare", seconds=120)
     if pollinations_image_ready() and _provider_available("pollinations"):
-        try:
-            return generate_pollinations_scene_image(
-                scene, output_path, channel, fresh=True, attempts=5,
-                landscape=landscape,
-            )
-        except Exception as exc:
-            errors.append(f"Pollinations: {exc}")
-            _pause_provider("pollinations", seconds=90)
+        # A broken or rate-limited answer is often gone a few seconds later, so
+        # one more short try comes before moving on to the next source.
+        for retry in range(2):
+            try:
+                return generate_pollinations_scene_image(
+                    scene, output_path, channel, fresh=True,
+                    attempts=5 if retry == 0 else 2, landscape=landscape,
+                )
+            except Exception as exc:
+                if retry == 0:
+                    print(f"[visuals] Pollinations failed for '{scene.label}' ({exc}); "
+                          f"retrying once in {_POLLINATIONS_RETRY_SECONDS}s")
+                    time.sleep(_POLLINATIONS_RETRY_SECONDS)
+                    continue
+                errors.append(f"Pollinations: {exc}")
+                _pause_provider("pollinations", seconds=90)
     # Pexels is the reliable stock source when both AI providers are down.
     # Openverse/Wikimedia are searched afterwards because they return far fewer
     # usable, on-topic photos.

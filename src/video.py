@@ -46,9 +46,9 @@ def validate_rendered_video(video_path: Path, content_type: str = "short") -> No
         capture_output=True,
         text=True,
     )
-    # Only the first field: a stream with side data (an ICC colour profile from a
-    # scene picture) is printed as "video," and a finished video was refused.
-    streams = {line.strip().split(",")[0] for line in result.stdout.splitlines() if line.strip()}
+    # ffprobe may add an empty field ("video,") for a stream with side data
+    # (Remotion's map videos), so only the first field counts.
+    streams = {line.split(",")[0].strip() for line in result.stdout.splitlines() if line.strip()}
     if "video" not in streams:
         raise RuntimeError(f"Rendered video has no video stream: {video_path}")
     if "audio" not in streams:
@@ -438,6 +438,16 @@ def _scene_clip(scene: Scene, duration: float, output_path: Path, run_dir: Path,
 
     if not stock_video_enabled(channel):
         return None
+    # Scenes whose footage Video QA found unrelated are re-made with their own
+    # picture (video_qa.reedit_plan / pipeline re-edit).
+    try:
+        import json as _json
+
+        no_stock = set(_json.loads((run_dir / "no_stock_scenes.json").read_text(encoding="utf-8")))
+    except Exception:
+        no_stock = set()
+    if output_path.stem in no_stock:
+        return None
     clip_path = run_dir / f"clip_{output_path.stem}.mp4"
     if clip_path.exists() and clip_path.stat().st_size > 100_000:
         return clip_path
@@ -490,20 +500,6 @@ def _render_scene(scene: Scene, duration: float, output_path: Path, run_dir: Pat
                 meta = earlier.with_suffix(".pexels.json")
                 if meta.exists():
                     shutil.copy2(meta, run_dir / meta.name)
-    # A scene re-edited after Video QA found its stock footage unrelated to the
-    # narration: no stock at all, only a picture generated from its own line.
-    from .reedit import line_picture_scene, no_stock_scenes
-
-    try:
-        scene_number = int(output_path.stem.rsplit("_", 1)[-1])
-    except ValueError:
-        scene_number = 0
-    if not reuse_from and scene_number in no_stock_scenes(run_dir):
-        line_scene = line_picture_scene(scene, scene_number)
-        image_path = resolve_scene_image(line_scene, run_dir, channel, require_real_image=True,
-                                         landscape=content_type == "long", allow_stock=False)
-        return _encode_scene(scene, duration, output_path, run_dir, audio_path, marks, content_type,
-                             edge_fades, image_path=image_path, cinematic=is_cinematic(channel))
     # A fact video opens on its subject's real photo, and shows it again where
     # a scene names the subject (archive_images.py); the rest is video.
     real_photo = None
@@ -522,7 +518,40 @@ def _render_scene(scene: Scene, duration: float, output_path: Path, run_dir: Pat
             except Exception as exc:
                 print(f"[video] {output_path.stem}: real photo unavailable ({exc})")
     cinematic = is_cinematic(channel)
-    clip_path = None if real_photo else _scene_clip(scene, duration, output_path, run_dir, channel, content_type)
+    # A line no camera can film (a joke, a talking animal) on a real-footage
+    # channel is drawn in the channel's fun style instead (stock_video.py).
+    fun = False
+    fun_style = str(getattr(channel, "fun_style", "") or "").strip()
+    if fun_style and not reuse_from and not real_photo:
+        from .stock_video import is_fun_scene
+
+        fun = is_fun_scene(scene, run_dir)
+        if fun:
+            import dataclasses
+
+            style = str(getattr(channel, "image_style", "") or "")
+            prompt = str(scene.image_prompt or scene.label)
+            prompt = prompt.replace(style, fun_style) if style and style in prompt else f"{prompt}, {fun_style}"
+            scene = dataclasses.replace(scene, image_prompt=prompt)
+    # A 3D space shot picked for this scene (animation.py) is its footage, fitted,
+    # graded and captioned like a stock clip. None keeps the usual footage.
+    space = None
+    if not real_photo:
+        try:
+            from .animation import space_clip
+
+            space = space_clip(output_path.stem, duration, run_dir, content_type)
+        except Exception as exc:
+            print(f"[animation] {output_path.stem}: skipped ({exc})")
+    if space:
+        try:
+            return _encode_scene(scene, duration, output_path, run_dir, audio_path, marks,
+                                 content_type, edge_fades, clip_paths=[space], cinematic=cinematic)
+        except subprocess.CalledProcessError as exc:
+            print(f"[animation] {output_path.stem}: clip failed to encode ({exc}); using the usual footage")
+            output_path.unlink(missing_ok=True)
+            (run_dir / "animation" / f"{output_path.stem}.json").unlink(missing_ok=True)
+    clip_path = None if (real_photo or fun) else _scene_clip(scene, duration, output_path, run_dir, channel, content_type)
     if clip_path:
         clips = [clip_path]
         if cinematic:
@@ -545,13 +574,17 @@ def _render_scene(scene: Scene, duration: float, output_path: Path, run_dir: Pat
 
         image_path = reused_image(scene, reuse_from)
     if not image_path:
+        try:
+            scene_number = int(output_path.stem.rsplit("_", 1)[-1])
+        except ValueError:
+            scene_number = None
         image_path = resolve_scene_image(
             scene, run_dir, channel, require_real_image=True,
-            landscape=content_type == "long",
+            landscape=content_type == "long", scene_number=scene_number,
         )
     if not image_path or not image_path.exists():
         raise RuntimeError(f"Scene image missing for {scene.label}")
-    layers = _scene_layers(image_path, output_path, run_dir, channel, content_type)
+    layers = _scene_layers(image_path, output_path, run_dir, channel, content_type, force=fun)
     if layers:
         try:
             return _encode_scene(
@@ -568,11 +601,12 @@ def _render_scene(scene: Scene, duration: float, output_path: Path, run_dir: Pat
     )
 
 
-def _scene_layers(image_path: Path, output_path: Path, run_dir: Path, channel, content_type: str) -> tuple[Path, Path] | None:
-    """Character and background layers for an animated scene, or None."""
+def _scene_layers(image_path: Path, output_path: Path, run_dir: Path, channel, content_type: str, force: bool = False) -> tuple[Path, Path] | None:
+    """Character and background layers for an animated scene, or None.
+    `force`: a drawn (fun) scene on a footage channel is animated too."""
     from .animate import animation_enabled, prepare_layers
 
-    if not (settings.enable_motion and animation_enabled(channel)):
+    if not (settings.enable_motion and (force or animation_enabled(channel))):
         return None
     try:
         return prepare_layers(image_path, run_dir, output_path.stem, *_dimensions(content_type))
@@ -765,40 +799,12 @@ def _crossfade_join(
     return output_path
 
 
-def write_scene_timings(lesson: Lesson, run_dir: Path, holds: list[float], audio_path: Path | None) -> Path:
-    """Write where each scene really starts in the finished video.
-
-    With per-scene audio, scene i starts at the sum of the holds before it, in
-    both the crossfade and the plain-cut join (see _crossfade_join). Without it
-    the scenes share the voice's length equally. The preview, cover frame and
-    presenter keep the video's timing; the end screen only adds to its end. The
-    chapters (seo.py) and the Video QA storyboard read this file.
-    """
-    import json as _json
-
-    count = max(1, len(lesson.scenes))
-    if holds and len(holds) == len(lesson.scenes):
-        durations = list(holds)
-    else:
-        total = max(2.5 * count, _audio_duration(audio_path) if audio_path and Path(audio_path).exists() else 0.0)
-        durations = [total / count] * count
-    rows, start = [], 0.0
-    for index, (scene, duration) in enumerate(zip(lesson.scenes, durations), start=1):
-        rows.append({"scene": index, "label": scene.label, "start": round(start, 3),
-                     "duration": round(duration, 3), "line": scene.line})
-        start += duration
-    path = Path(run_dir) / "scene_timings.json"
-    path.write_text(_json.dumps({"scenes": rows, "total": round(start, 3)}, indent=2, ensure_ascii=False),
-                    encoding="utf-8")
-    return path
-
-
 def render_video(lesson: Lesson, audio_path: Path, output_path: Path, run_dir: Path, scene_audio_paths: list[Path] | None = None, channel=None, scene_marks: list | None = None, content_type: str = "short", reuse_from: Path | None = None) -> Path:
     """Render the scenes, join them, then open the video on a preview montage."""
     result = _render_and_join(lesson, audio_path, output_path, run_dir, scene_audio_paths, channel,
                               scene_marks, content_type, reuse_from)
     try:
-        add_end_card(result, run_dir, content_type)
+        add_end_card(result, run_dir, content_type, kids=bool(getattr(channel, "made_for_kids", False)))
     except Exception as exc:
         print(f"[video] end card skipped ({exc})")
     if settings.enable_preview and scene_audio_paths:
@@ -816,10 +822,7 @@ def render_video(lesson: Lesson, audio_path: Path, output_path: Path, run_dir: P
             print(f"[video] preview skipped ({exc})")
         if animated:
             # The opener replaces scene 1's picture, so the animated hook goes
-            # over the finished video's first seconds instead. The video was
-            # just joined afresh, so an earlier render's marker (a resumed run,
-            # a Video QA re-edit) must not stop the hook from going on again.
-            (Path(run_dir) / "motion" / "video_hook.done").unlink(missing_ok=True)
+            # over the finished video's first seconds instead.
             hook_over(result, run_dir, question or lesson.title, lesson, channel, content_type)
     return result
 
@@ -886,10 +889,7 @@ def add_preview(video_path: Path, run_dir: Path, title: str, first_seconds: floa
     starts = [first_seconds + usable * (i + 0.5) / shots for i in range(shots)]
     W, H = _dimensions(content_type)
     # Where the karaoke captions sit (_write_karaoke_ass: bottom-aligned, MarginV).
-    # A Short's karaoke lines reach down to about 96% of the frame; a zone that
-    # stopped at 80% left other scenes' captions readable under the opener.
-    zone_y = int(H * 0.60) if content_type == "short" else int(H * 0.72)
-    zone_h = H - zone_y
+    zone_y, zone_h = (int(H * 0.60), int(H * 0.20)) if content_type == "short" else (int(H * 0.72), int(H * 0.25))
     clean = (question or _re.sub(r"\s*\|.*$", "", str(title or ""))).strip().upper()
     width = 18 if content_type == "short" else 36
     title_file = run_dir / "preview_title.txt"
@@ -908,12 +908,11 @@ def add_preview(video_path: Path, run_dir: Path, title: str, first_seconds: floa
     parts.append(
         "".join(f"[c{i}]" for i in range(shots)) + f"concat=n={shots}:v=1:a=0,split[m][z]"
     )
-    # Blurred down to the frame's bottom edge; only the top edge fades in (no
-    # hard band), so the lowest caption line is hidden as well.
-    feather = zone_h // 5
+    # Blurred, with edges that fade out (no hard band).
+    feather = zone_h // 4
     parts.append(
         f"[z]crop=iw:{zone_h}:0:{zone_y},gblur=sigma=26,format=yuva420p,"
-        f"geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='255*min(1,Y/{feather})'[zb]"
+        f"geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='255*min(1,min(Y,H-1-Y)/{feather})'[zb]"
     )
     if show_title:
         parts.append(
@@ -924,8 +923,7 @@ def add_preview(video_path: Path, run_dir: Path, title: str, first_seconds: floa
             f"alpha='min(1,t/0.25)'[pre]"
         )
     else:
-        # The animated hook (motion_graphics.hook_over) is laid over afterwards,
-        # so no static title is burnt in under it.
+        # The animated hook (motion_graphics.hook_over) is laid over afterwards.
         parts.append(f"[m][zb]overlay=0:{zone_y}[pre]")
     parts.append(f"[0:v]trim=start={span:.3f},setpts=PTS-STARTPTS[rest]")
     parts.append("[pre][rest]concat=n=2:v=1:a=0,format=yuv420p[v]")
@@ -945,87 +943,67 @@ def add_preview(video_path: Path, run_dir: Path, title: str, first_seconds: floa
     return video_path
 
 
-def add_cover_frame(video_path: Path, cover_path: Path, run_dir: Path, content_type: str = "short",
-                    hold: float = 0.5, fade: float = 0.3, middle: float = 1.2) -> Path:
-    """Show the video's thumbnail at its start and again for `middle` seconds at its midpoint.
-
-    The Shorts tab and the Shorts feed do not show the thumbnail set through the
-    API. The start alone was not enough: the Shorts tab shows YouTube's frame
-    from the exact middle of the video (oar2.jpg is the same picture as hq2.jpg),
-    so a channel's Shorts page showed caption frames instead of its cards. The
-    card is shown full screen across the midpoint, faded in and out. The voice
-    is untouched and the video keeps its length.
-    """
-    total = _audio_duration(video_path)
-    if total < hold + fade + 2 or not cover_path.exists():
-        return video_path
-    W, H = _dimensions(content_type)
-    end = hold + fade
-    mid_fade = 0.15
-    mid_start = max(end + 0.5, total / 2 - middle / 2)
-    use_middle = middle > 0 and total >= 8 and mid_start + middle < total - 1
-    scale = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,format=yuva420p"
-    graph = (
-        f"[1:v]{scale},fade=t=out:st={hold:.2f}:d={fade:.2f}:alpha=1[cover];"
-        f"[0:v][cover]overlay=0:0:eof_action=pass:enable='lt(t,{end:.2f})'"
-    )
-    inputs = ["-loop", "1", "-framerate", "30", "-t", f"{end + 0.1:.2f}", "-i", str(cover_path)]
-    if use_middle:
-        graph += (
-            f"[v1];[2:v]{scale},fade=t=in:st=0:d={mid_fade:.2f}:alpha=1,"
-            f"fade=t=out:st={middle - mid_fade:.2f}:d={mid_fade:.2f}:alpha=1,"
-            f"setpts=PTS-STARTPTS+{mid_start:.3f}/TB[mid];"
-            f"[v1][mid]overlay=0:0:eof_action=pass:"
-            f"enable='between(t,{mid_start:.3f},{mid_start + middle:.3f})'"
-        )
-        inputs += ["-loop", "1", "-framerate", "30", "-t", f"{middle:.2f}", "-i", str(cover_path)]
-    graph += ",format=yuv420p[v]"
-    out = run_dir / "with_cover.mp4"
-    quality = _quality()
-    subprocess.run([
-        ffmpeg_bin(), "-y", "-v", "error", "-i", str(video_path), *inputs,
-        "-filter_complex", graph,
-        "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-preset", quality["preset"], "-crf", quality["crf"],
-        "-c:a", "copy", "-movflags", "+faststart", str(out),
-    ], check=True)
-    if abs(_audio_duration(out) - total) > 1.0:
-        out.unlink(missing_ok=True)
-        raise RuntimeError("cover frame changed the video length")
-    out.replace(video_path)
-    where = f" and {middle:.1f}s at {mid_start + middle / 2:.1f}s (the Shorts tab frame)" if use_middle else ""
-    print(f"[video] shows its thumbnail for {hold:.1f}s at the start{where}")
-    return video_path
+# (word, button colour, text colour): the owner wants these on every video (2026-12-03).
+_CTA_BUTTONS = (("LIKE", "0x1e88e5", "white"), ("SHARE", "0x43a047", "white"),
+                ("SUBSCRIBE", "0xe53935", "white"), ("COMMENT", "0xfdd835", "black"))
 
 
-def add_end_card(video_path: Path, run_dir: Path, content_type: str, seconds: float = 4.0) -> Path:
-    """A small "LIKE • SUBSCRIBE • COMMENT" tag over the last seconds, gently bobbing.
+def _cta_filters(width: int, run_dir: Path, start: float, kids: bool, top: int) -> list[str]:
+    """Coloured LIKE / SHARE / SUBSCRIBE / COMMENT buttons from `start` seconds."""
+    font = font_path()
+    font_arg = f":fontfile='{escape_filter_path(font)}'" if font else ""
+    s = min(width, 1080) / 1080   # same size on a Short and a wide video
+    size, pad, gap = int(40 * s), int(18 * s), int(16 * s)
+    # Made for kids: comments are off, so a grown-up is asked instead.
+    buttons = ((("ASK A GROWN-UP TO LIKE & SUBSCRIBE", "0xe53935", "white"),) if kids else _CTA_BUTTONS)
+    probe = run_dir / "_cta_probe.txt"
+    rows: list[list[tuple[str, str, str, int]]] = [[]]
+    used = 0
+    for word, colour, ink in buttons:
+        if font:
+            from .presenter import _text_width
 
-    It goes near the top, clear of the captions and of the YouTube/TikTok
-    buttons at the bottom; the narrator says the same (pipeline._with_end_call).
+            probe.write_text(word, encoding="utf-8")
+            w = _text_width(probe, font, size) + 2 * pad
+        else:
+            w = int(len(word) * size * 0.62) + 2 * pad
+        if rows[-1] and used + gap + w > width * 0.9:
+            rows.append([])
+            used = 0
+        rows[-1].append((word, colour, ink, w))
+        used += (gap if used else 0) + w
+    filters, line_h = [], size + 2 * pad
+    enable = f"enable='gte(t,{start:.2f})'"
+    for r, row in enumerate(rows):
+        x = (width - (sum(w for *_x, w in row) + gap * (len(row) - 1))) // 2
+        y = top + r * (line_h + gap)
+        for index, (word, colour, ink, w) in enumerate(row):
+            file = run_dir / f"cta_{r}_{index}.txt"
+            file.write_text(word, encoding="utf-8")
+            filters.append(f"drawbox=x={x}:y={y}:w={w}:h={line_h}:color={colour}@0.95:t=fill:{enable}")
+            filters.append(f"drawtext=textfile='{escape_filter_path(str(file))}'{font_arg}:fontsize={size}:"
+                           f"fontcolor={ink}:x={x}+({w}-text_w)/2:y={y}+({line_h}-text_h)/2:{enable}")
+            x += w + gap
+    return filters
+
+
+def add_end_card(video_path: Path, run_dir: Path, content_type: str, seconds: float = 4.0,
+                 kids: bool = False) -> Path:
+    """LIKE / SHARE / SUBSCRIBE / COMMENT buttons over the last seconds of every video.
+
+    They sit in the upper part of the frame, clear of the captions and of the
+    YouTube/TikTok buttons; the narrator says the same (pipeline._with_end_call).
     """
     total = _audio_duration(video_path)
     if total < seconds + 6:
         return video_path
     start = total - seconds
-    text_file = run_dir / "end_card.txt"
-    text_file.write_text("LIKE  \u2022  SUBSCRIBE  \u2022  COMMENT", encoding="utf-8")
-    font = font_path()
-    font_arg = f":fontfile='{escape_filter_path(font)}'" if font else ""
-    _, H = _dimensions(content_type)
-    size, y = (50, int(H * 0.16)) if content_type == "short" else (38, int(H * 0.08))
-    vf = (
-        f"drawtext=textfile='{escape_filter_path(str(text_file))}'{font_arg}:fontsize={size}:"
-        f"fontcolor=white:box=1:boxcolor=0xe53935@0.95:boxborderw=22:"
-        f"x=(w-text_w)/2:y={y}+10*sin(2*PI*1.6*(t-{start:.2f})):"
-        f"enable='gte(t,{start:.2f})':alpha='min(1,(t-{start:.2f})/0.3)'"
-    )
+    W, H = _dimensions(content_type)
+    top = int(H * 0.14) if content_type == "short" else int(H * 0.08)
     out = run_dir / "with_end_card.mp4"
-    quality = _quality()
-    subprocess.run([
-        ffmpeg_bin(), "-y", "-v", "error", "-i", str(video_path), "-vf", vf,
-        "-c:v", "libx264", "-preset", quality["preset"], "-crf", quality["crf"],
-        "-c:a", "copy", "-movflags", "+faststart", str(out),
-    ], check=True)
+    subprocess.run([ffmpeg_bin(), "-y", "-v", "error", "-i", str(video_path),
+                    "-vf", ",".join(_cta_filters(W, run_dir, start, kids, top)),
+                    *_video_encode_args(), "-c:a", "copy", "-movflags", "+faststart", str(out)], check=True)
     out.replace(video_path)
     return video_path
 
@@ -1040,7 +1018,7 @@ def _render_and_join(lesson: Lesson, audio_path: Path, output_path: Path, run_di
 
     if stock_video_enabled(channel) and reuse_from is None:
         # One AI call names what each scene's footage must show (stock_video.py).
-        plan_clip_shots(list(lesson.scenes), run_dir)
+        plan_clip_shots(list(lesson.scenes), run_dir, channel)
 
     # Per-scene on-screen time, decided up front so the crossfade maths below
     # can line every clip up with its own narration.
@@ -1051,7 +1029,34 @@ def _render_and_join(lesson: Lesson, audio_path: Path, output_path: Path, run_di
     if settings.enable_transitions and len(holds) > 1:
         # Never let a transition eat more than a third of the shortest scene.
         transition = max(0.0, min(settings.transition_seconds, min(holds) * 0.35))
-    write_scene_timings(lesson, run_dir, holds, audio_path)
+    # Where each scene starts in the finished video, for real chapters and the
+    # QA storyboard (video_qa.py). With crossfades a scene is on screen for its
+    # hold; without them each clip is its hold (or an equal share).
+    try:
+        import json as _json
+
+        if holds:
+            lengths = holds
+        else:
+            share = max(2.5 * scene_count, _audio_duration(audio_path)) / scene_count
+            lengths = [share] * scene_count
+        starts, at = [], 0.0
+        for length in lengths:
+            starts.append(round(at, 2))
+            at += length
+        (run_dir / "scene_timings.json").write_text(
+            _json.dumps({"starts": starts, "lengths": [round(x, 2) for x in lengths], "transition": transition}),
+            encoding="utf-8")
+    except Exception as exc:
+        print(f"[video] scene timings not saved: {exc}")
+
+    # Which scenes get a free animation, on channels that switched it on (animation.py).
+    try:
+        from .animation import plan as plan_animation
+
+        plan_animation(lesson, channel, run_dir)
+    except Exception as exc:
+        print(f"[animation] skipped: {exc}")
 
     scene_files = []
     for index, scene in enumerate(lesson.scenes, start=1):
@@ -1083,6 +1088,13 @@ def _render_and_join(lesson: Lesson, audio_path: Path, output_path: Path, run_di
                             skip_hook=bool(settings.enable_preview and scene_audio_paths))
     except Exception as exc:
         print(f"[motion] skipped: {exc}")
+    # Doodle animal stickers (Lottie) over the scenes picked for them (animation.py).
+    try:
+        from .animation import apply_overlays
+
+        apply_overlays(run_dir, scene_files, content_type)
+    except Exception as exc:
+        print(f"[animation] stickers skipped: {exc}")
 
     if transition and len(scene_files) > 1:
         for attempt_transition in (transition, 0.0):

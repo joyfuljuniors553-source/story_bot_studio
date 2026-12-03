@@ -12,6 +12,8 @@ make up half or more of the shorter one are the same subject:
 DimeHorizon put out net worth and credit scores three times each and Veylora
 Earth the fossil record three times in a week; the scene-label check in
 daily_runner never saw it, because each script was written in new words.
+
+Used only for channels with "avoid_covered_subjects": true (channels.json).
 """
 from __future__ import annotations
 
@@ -22,6 +24,11 @@ from datetime import datetime, timedelta, timezone
 from .config import settings
 
 WINDOW_DAYS = 45
+
+
+def enabled(channel) -> bool:
+    """True for a channel that keeps its recent subjects out of new videos."""
+    return bool(getattr(channel, "avoid_covered_subjects", False)) and not getattr(channel, "builtin", False)
 
 _FILLER = {
     "a", "an", "the", "and", "or", "of", "to", "in", "on", "at", "by", "for", "from", "with", "into",
@@ -85,7 +92,7 @@ def recent_titles(channel, days: int = WINDOW_DAYS, youtube: bool = True) -> lis
     titles: list[str] = []
     if settings.db_path.exists():
         since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-        conn = sqlite3.connect(settings.db_path)
+        conn = sqlite3.connect(settings.db_path, timeout=30)
         try:
             titles += [str(row[0]) for row in conn.execute(
                 """SELECT title FROM videos

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import io
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -48,17 +49,33 @@ SECRET_GLOBS = ["client_secret_*.json", "token*.json",
                 "data/brand/*/style.md", "data/brand/*/logo.png"]
 
 
+def _tracked_brand_files() -> set[str]:
+    """Brand files git already carries to the run (checkout), as relative paths.
+    GitHub refuses a secret over 48 KB, and one committed logo alone can be
+    600 KB, so those are not packed again. Without git: an empty set."""
+    try:
+        out = subprocess.run(["git", "ls-files", "data/brand"], cwd=ROOT, capture_output=True,
+                             text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return set(out.stdout.split()) if out.returncode == 0 else set()
+
+
 def _collect() -> list[Path]:
     found: list[Path] = []
     for name in SECRET_FILES:
         path = ROOT / name
         if path.is_file():
             found.append(path)
+    tracked = _tracked_brand_files()
     for pattern in SECRET_GLOBS:
         for path in sorted(ROOT.glob(pattern)):
             # .bak copies are old logins; shipping them would only confuse.
-            if path.is_file() and not path.name.endswith(".bak"):
-                found.append(path)
+            if not path.is_file() or path.name.endswith(".bak"):
+                continue
+            if str(path.relative_to(ROOT)).replace("\\", "/") in tracked:
+                continue
+            found.append(path)
     return found
 
 

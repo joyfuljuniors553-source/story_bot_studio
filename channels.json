@@ -45,7 +45,19 @@
       ],
       "long_days": [
         "Mon"
-      ]
+      ],
+      "release_shorts": [
+        "09:30",
+        "13:30",
+        "17:30",
+        "21:30"
+      ],
+      "release_long": [
+        "19:00"
+      ],
+      "clip_memory_days": 30,
+      "strict_clip_match": true,
+      "avoid_covered_subjects": true
     },
     {
       "id": "quasorynth_space",
@@ -152,7 +164,19 @@
         "milky way",
         "telescope"
       ],
-      "music_mood": "ambient"
+      "music_mood": "ambient",
+      "release_shorts": [
+        "09:00",
+        "13:00",
+        "17:00",
+        "21:00"
+      ],
+      "release_long": [
+        "19:30"
+      ],
+      "clip_memory_days": 30,
+      "strict_clip_match": true,
+      "avoid_covered_subjects": true
     },
     {
       "id": "veylora_earth",
@@ -221,7 +245,19 @@
         "https://www.youtube.com/@AncientArchitects",
         "https://www.youtube.com/@WorldOfAntiquity",
         "https://www.youtube.com/@CuriousArchive"
-      ]
+      ],
+      "release_shorts": [
+        "08:30",
+        "12:30",
+        "16:30",
+        "20:30"
+      ],
+      "release_long": [
+        "15:30"
+      ],
+      "clip_memory_days": 30,
+      "strict_clip_match": true,
+      "avoid_covered_subjects": true
     },
     {
       "id": "dime_horizon",
@@ -289,7 +325,19 @@
         "https://www.youtube.com/@EconomicsExplained",
         "https://www.youtube.com/@MoneyMacro",
         "https://www.youtube.com/@WealthHacker"
-      ]
+      ],
+      "release_shorts": [
+        "08:00",
+        "12:00",
+        "16:00",
+        "21:00"
+      ],
+      "release_long": [
+        "20:00"
+      ],
+      "clip_memory_days": 30,
+      "strict_clip_match": true,
+      "avoid_covered_subjects": true
     },
     {
       "id": "abyssoryn_earth_mysterie",
@@ -357,7 +405,19 @@
         "https://www.youtube.com/@BizarreBeasts",
         "https://www.youtube.com/@RealScience"
       ],
-      "music_mood": "ambient"
+      "music_mood": "ambient",
+      "release_shorts": [
+        "07:30",
+        "10:30",
+        "14:30",
+        "18:30"
+      ],
+      "release_long": [
+        "21:30"
+      ],
+      "clip_memory_days": 30,
+      "strict_clip_match": true,
+      "avoid_covered_subjects": true
     }
   ]
 }

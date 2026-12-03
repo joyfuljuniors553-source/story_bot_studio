@@ -434,6 +434,20 @@ def _github_state_db():
                 _QA_GITHUB_DB.parent.mkdir(parents=True, exist_ok=True)
                 tmp = _QA_GITHUB_DB.with_suffix(".part")
                 tmp.write_bytes(data)
+                try:
+                    # A state saved by an older bot keeps its old tables (seo_changes with
+                    # "parts"); bring the copy to this bot's layout before the pages read it.
+                    import sqlite3 as _sq
+
+                    from src.db import migrate_other_bot_tables
+
+                    _conn = _sq.connect(tmp)
+                    try:
+                        migrate_other_bot_tables(_conn, force=True)
+                    finally:
+                        _conn.close()
+                except Exception as exc:
+                    print(f"[dashboard] GitHub state copy not migrated: {exc}")
                 tmp.replace(_QA_GITHUB_DB)
             except Exception as exc:
                 print(f"[dashboard] GitHub state not refreshed: {exc}")

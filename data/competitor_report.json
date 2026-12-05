@@ -1,0 +1,106 @@
+{
+  "made_at": "2026-12-03T16:54+00:00",
+  "channels": {
+    "star_life_stories": {
+      "days": 14,
+      "own_videos": 23,
+      "own_views_per_day": 1.1,
+      "competitor_videos": 14,
+      "competitors": [
+        {
+          "name": "Facts Verse",
+          "videos": 8,
+          "views_per_day": 2.0,
+          "vs_own": 1.78,
+          "verdict": "strong"
+        },
+        {
+          "name": "Biography",
+          "videos": 6,
+          "views_per_day": 1.8,
+          "vs_own": 1.65,
+          "verdict": "strong"
+        }
+      ]
+    },
+    "quasorynth_space": {
+      "days": 14,
+      "own_videos": 24,
+      "own_views_per_day": 1.5,
+      "competitor_videos": 7,
+      "competitors": [
+        {
+          "name": "Astrum",
+          "videos": 1,
+          "views_per_day": 155.2,
+          "vs_own": 105.06,
+          "verdict": "too early"
+        },
+        {
+          "name": "Astrum Extra",
+          "videos": 1,
+          "views_per_day": 15.0,
+          "vs_own": 10.13,
+          "verdict": "too early"
+        },
+        {
+          "name": "Insane Curiosity",
+          "videos": 5,
+          "views_per_day": 6.7,
+          "vs_own": 4.54,
+          "verdict": "strong"
+        }
+      ]
+    },
+    "veylora_earth": {
+      "days": 14,
+      "own_videos": 25,
+      "own_views_per_day": 11.6,
+      "competitor_videos": 0,
+      "competitors": []
+    },
+    "dime_horizon": {
+      "days": 14,
+      "own_videos": 0,
+      "own_views_per_day": 0.0,
+      "competitor_videos": 0,
+      "competitors": []
+    },
+    "abyssoryn_earth_mysterie": {
+      "days": 14,
+      "own_videos": 11,
+      "own_views_per_day": 2.6,
+      "competitor_videos": 5,
+      "competitors": [
+        {
+          "name": "BeyondTheBlue",
+          "videos": 1,
+          "views_per_day": 7.6,
+          "vs_own": 2.91,
+          "verdict": "too early"
+        },
+        {
+          "name": "Schmidt Ocean Institute",
+          "videos": 1,
+          "views_per_day": 2.4,
+          "vs_own": 0.92,
+          "verdict": "too early"
+        },
+        {
+          "name": "MBARI (Monterey Bay Aquarium Research Institute)",
+          "videos": 1,
+          "views_per_day": 1.0,
+          "vs_own": 0.39,
+          "verdict": "too early"
+        },
+        {
+          "name": "EVNautilus",
+          "videos": 2,
+          "views_per_day": 0.3,
+          "vs_own": 0.13,
+          "verdict": "weak"
+        }
+      ]
+    }
+  }
+}

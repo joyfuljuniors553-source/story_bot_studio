@@ -1,0 +1,85 @@
+{
+ "veylora_earth": {
+  "short": {
+   "hesperotherium": "2026-11-30T15:45:11.057864+00:00",
+   "burgess shale": "2026-12-03T22:57:21.940453+00:00",
+   "kabwe 1": "2026-12-03T22:57:46.272079+00:00",
+   "broken hill skull": "2026-12-03T22:57:47.115913+00:00",
+   "palaeoloxodon": "2026-12-04T02:45:47.421982+00:00"
+  }
+ },
+ "dime_horizon": {
+  "short": {
+   "credit score in the united states": "2026-11-30T16:16:00.444828+00:00",
+   "kardashev envelope": "2026-11-30T16:16:00.956741+00:00",
+   "emergency fund": "2026-11-30T16:16:01.223100+00:00",
+   "standard portfolio theory": "2026-11-30T16:16:01.361343+00:00",
+   "rebalancing (portfolio)": "2026-11-30T16:16:06.024727+00:00",
+   "tax-advantaged account": "2026-11-30T16:16:06.155549+00:00",
+   "sep-ira": "2026-11-30T16:16:09.399571+00:00",
+   "mega backdoor roth": "2026-11-30T16:16:10.188174+00:00",
+   "tax-loss harvesting": "2026-11-30T16:16:10.576417+00:00",
+   "dividend reinvestment plan": "2026-11-30T16:16:13.547703+00:00",
+   "bank panic of 1930": "2026-11-30T16:16:18.961334+00:00",
+   "guaranteed investment certificate": "2026-12-01T00:09:59.637965+00:00",
+   "life settlement": "2026-12-01T00:10:56.811881+00:00",
+   "high-yield debt": "2026-12-04T03:43:57.866502+00:00",
+   "avalanche method": "2026-12-04T03:43:58.040420+00:00",
+   "consumer bankruptcy": "2026-12-04T03:43:58.075812+00:00"
+  }
+ },
+ "star_life_stories": {
+  "short": {
+   "javier bardem": "2026-12-01T18:32:53.999645+00:00",
+   "harrison ford": "2026-12-05T02:37:30.525759+00:00",
+   "luciano pavarotti": "2026-12-05T02:38:05.301845+00:00",
+   "mick jagger": "2026-12-05T02:38:12.497808+00:00"
+  }
+ },
+ "quasorynth_space": {
+  "short": {
+   "ceres (dwarf planet)": "2026-12-03T20:28:02.154639+00:00",
+   "mimas": "2026-12-04T01:57:57.861783+00:00",
+   "miranda (moon)": "2026-12-04T01:58:06.952523+00:00",
+   "phoebe (moon)": "2026-12-05T03:35:54.259311+00:00"
+  }
+ },
+ "abyssoryn_earth_mysterie": {
+  "short": {
+   "psychrolutes marcidus": "2026-12-03T23:59:50.498492+00:00",
+   "pyroteuthis margaritifera": "2026-12-04T05:19:20.987073+00:00",
+   "hadalzone": "2026-12-05T12:53:09.128876+00:00",
+   "abyssal zone": "2026-12-05T12:53:14.903236+00:00",
+   "subglacial lake ellsworth": "2026-12-05T12:53:15.458843+00:00",
+   "jellyfish": "2026-12-05T13:34:14.108211+00:00"
+  },
+  "long": {
+   "vampire squid": "2026-12-05T06:00:36.524865+00:00",
+   "kermadec trench": "2026-12-05T06:00:36.654881+00:00",
+   "java trench": "2026-12-05T06:00:36.737163+00:00",
+   "ss republic (1865)": "2026-12-05T06:00:36.832193+00:00",
+   "ss yongala": "2026-12-05T06:00:37.027332+00:00",
+   "ms zenobia": "2026-12-05T06:00:37.128987+00:00",
+   "ss president coolidge": "2026-12-05T06:00:37.223812+00:00",
+   "lake whillans": "2026-12-05T06:00:37.316505+00:00",
+   "whillans ice stream": "2026-12-05T06:00:37.632122+00:00",
+   "subglacial lake ellsworth": "2026-12-05T06:00:37.727032+00:00",
+   "mercator mud volcano": "2026-12-05T06:01:23.988940+00:00",
+   "håkon mosby mud volcano": "2026-12-05T06:01:24.093778+00:00",
+   "atlantis massif": "2026-12-05T06:01:24.208782+00:00",
+   "lost city (hydrothermal field)": "2026-12-05T06:01:24.333818+00:00",
+   "molloy deep": "2026-12-05T06:01:24.459042+00:00",
+   "diamantina trench": "2026-12-05T06:01:24.544472+00:00",
+   "puerto rico trench": "2026-12-05T06:01:24.642029+00:00",
+   "sunda trench": "2026-12-05T06:01:24.727055+00:00",
+   "frasassi caves": "2026-12-05T06:01:25.078199+00:00",
+   "barreleye": "2026-12-05T09:52:32.623388+00:00",
+   "grimpoteuthis": "2026-12-05T09:52:32.747062+00:00",
+   "bathynomus giganteus": "2026-12-05T09:52:32.837703+00:00",
+   "stomiidae": "2026-12-05T09:52:32.940075+00:00",
+   "blackfin icefish": "2026-12-05T09:52:33.071951+00:00",
+   "bathyphysa conifera": "2026-12-05T09:52:33.161892+00:00",
+   "whale fall": "2026-12-05T09:52:33.273710+00:00"
+  }
+ }
+}
